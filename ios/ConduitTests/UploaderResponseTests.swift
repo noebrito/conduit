@@ -1,5 +1,7 @@
 import XCTest
 import GRDB
+import SwiftUI
+import UIKit
 @testable import Conduit
 
 /// Tests for response → outbox state transition logic.
@@ -397,6 +399,146 @@ private final class StubReplyProtocol: URLProtocol {
 
     override class func canInit(with request: URLRequest) -> Bool {
         request.url?.host == "receiver.invalid"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: Self.status, httpVersion: "HTTP/1.1", headerFields: nil
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Self.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// Reviewer-facing evidence for "show what a batch carried and what the
+/// receiver said": drives the real commit paths into an in-memory database,
+/// then renders the batch detail and Test Connection result to PNGs
+/// (written only when `CONDUIT_EVIDENCE_DIR` is set).
+@MainActor
+final class DeliveryDetailEvidenceTests: XCTestCase {
+    private let steps = "HKQuantityTypeIdentifierStepCount"
+    private let heartRate = "HKQuantityTypeIdentifierHeartRate"
+    private let sleep = "HKCategoryTypeIdentifierSleepAnalysis"
+
+    private func stage(_ appState: AppState, batchID: String, types: [String]) throws {
+        var wh = WebhookConfig.makeDefault(url: "https://example.com", bearerTokenKeychainRef: "test")
+        try WebhookConfigDAO(appState.database).save(&wh)
+        let webhookID = wh.id
+        try appState.database.dbWriter.write { grdb in
+            for (i, type) in types.enumerated() {
+                var s = Conduit_V1_Sample(); s.uuid = "\(batchID)-\(i)"
+                try grdb.execute(
+                    sql: """
+                        INSERT INTO outbox
+                            (webhook_id, hk_sample_uuid, hk_type_id, payload_blob,
+                             created_at, state, batch_id, attempt_count)
+                        VALUES (?, ?, ?, ?, ?, 'inflight', ?, 0)
+                        """,
+                    arguments: [webhookID, s.uuid, type, (try? s.jsonUTF8Data()) ?? Data(), Date(), batchID]
+                )
+            }
+        }
+    }
+
+    private func entry(_ appState: AppState, _ batchID: String) throws -> DeliveryLogEntry {
+        try XCTUnwrap(appState.database.dbWriter.read { grdb in
+            try DeliveryLogEntry.filter(Column("batch_id") == batchID).fetchOne(grdb)
+        })
+    }
+
+    private func capture<V: View>(_ view: V, named name: String) throws {
+        // Rendering costs ~1s per screen; only pay it when collecting evidence.
+        guard ProcessInfo.processInfo.environment["CONDUIT_EVIDENCE_DIR"]?.isEmpty == false else { return }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let host = UIHostingController(rootView: view)
+        let window = UIWindow(windowScene: scene)
+        window.overrideUserInterfaceStyle = .light
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let deadline = Date().addingTimeInterval(1.2)
+        while Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+        host.view.layoutIfNeeded()
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        try writeArtifact(try XCTUnwrap(image.pngData()), named: name)
+    }
+
+    func testDeliveredBatchDetailListsSamplesByType() throws {
+        let appState = makeSnapshotAppState()
+        let batchID = "B7E1C0DE-0007-4D1A-9A11-DE11VERED001"
+        try stage(appState, batchID: batchID, types: [heartRate, heartRate, heartRate, steps, steps, sleep])
+        try appState.database.dbWriter.write { grdb in
+            try Uploader.commitSent(grdb, batchID: batchID, httpStatus: 200, accepted: 6, deduped: 0)
+        }
+        XCTAssertEqual(try OutboxDAO(appState.database).totalCount(), 0, "delivered rows are deleted")
+        let delivered = try entry(appState, batchID)
+        let vm = ActivityLogViewModel(appState: appState)
+        XCTAssertEqual(
+            vm.typeBreakdown(for: delivered),
+            .counts([.init(typeId: sleep, count: 1), .init(typeId: heartRate, count: 3), .init(typeId: steps, count: 2)])
+        )
+        try capture(
+            NavigationStack { ActivityBatchDetailView(entry: delivered, viewModel: vm).navigationTitle("Batch") }
+                .environment(appState),
+            named: "batch-detail-delivered.png"
+        )
+    }
+
+    func testFailedBatchDetailShowsReceiverReply() throws {
+        let appState = makeSnapshotAppState()
+        let batchID = "B7E1C0DE-0007-4D1A-9A11-FA11ED000422"
+        try stage(appState, batchID: batchID, types: [steps, steps, heartRate])
+        let body = Data(#"{"error":"invalid_sample","detail":"HKQuantityTypeIdentifierStepCount: field value_double is required (sample 2 of 3)"}"#.utf8)
+        try appState.database.dbWriter.write { grdb in
+            try Uploader.commitFailed(
+                grdb, batchID: batchID, httpStatus: 422, error: "HTTP 422: unprocessable entity",
+                receiverReply: ReceiverReply.excerpt(from: body)
+            )
+        }
+        let failed = try entry(appState, batchID)
+        XCTAssertEqual(failed.receiverReply, String(decoding: body, as: UTF8.self))
+        XCTAssertEqual(failed.typeCounts, [steps: 2, heartRate: 1])
+        try capture(
+            NavigationStack {
+                ActivityBatchDetailView(entry: failed, viewModel: ActivityLogViewModel(appState: appState))
+                    .navigationTitle("Batch")
+            }
+            .environment(appState),
+            named: "batch-detail-failed-422.png"
+        )
+    }
+
+    func testTestConnectionShowsReceiverReply() async throws {
+        EvidenceStubProtocol.status = 422
+        EvidenceStubProtocol.body = Data(#"{"error":"schema_version v1 not accepted; this receiver expects v2"}"#.utf8)
+        URLProtocol.registerClass(EvidenceStubProtocol.self)
+        defer { URLProtocol.unregisterClass(EvidenceStubProtocol.self) }
+
+        let result = await WebhookTester.test(url: "https://evidence-receiver.invalid/hook", token: "t")
+        XCTAssertEqual(result.receiverReply, #"{"error":"schema_version v1 not accepted; this receiver expects v2"}"#)
+        try capture(
+            NavigationStack {
+                Form { Section("Webhook") { WebhookTestView(isTesting: false, result: result, onTest: {}) } }
+                    .navigationTitle("Settings")
+            },
+            named: "test-connection-422.png"
+        )
+    }
+}
+
+private final class EvidenceStubProtocol: URLProtocol {
+    nonisolated(unsafe) static var status = 200
+    nonisolated(unsafe) static var body = Data()
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "evidence-receiver.invalid"
     }
 
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }

@@ -28,7 +28,9 @@ struct DeliveryLogDAO {
         }
     }
 
-    /// Returns the outbox rows associated with a batch, for per-type breakdown.
+    /// Returns the outbox rows associated with a batch. Only a fallback for the
+    /// per-type breakdown of entries written before `type_counts` was recorded:
+    /// a delivered batch's rows are already deleted, so only a failed batch's remain.
     func outboxRows(batchId: String) throws -> [OutboxRow] {
         try database.dbWriter.read { db in
             try OutboxRow
