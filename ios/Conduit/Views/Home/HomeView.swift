@@ -65,8 +65,10 @@ private struct ReviewPresentationAnchor: UIViewRepresentable {
 
 private struct HomeContent: View {
     let viewModel: HomeViewModel
+    @Environment(AppState.self) private var appState
 
     var body: some View {
+        ScrollViewReader { proxy in
         List {
             // Status
             Section {
@@ -89,6 +91,7 @@ private struct HomeContent: View {
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("Sync status: \(viewModel.syncStatusLabel)")
+                .id(HomeContent.statusRowID)
 
                 if let line = viewModel.receiverRejectedLine {
                     Text(line)
@@ -157,7 +160,15 @@ private struct HomeContent: View {
             }
         }
         .listStyle(.insetGrouped)
+        // A tap on the sync-stopped notification lands here: bring the
+        // status row, and the recovery line under it, into view.
+        .onChange(of: appState.homeRecoveryRequest) { _, _ in
+            withAnimation { proxy.scrollTo(HomeContent.statusRowID, anchor: .top) }
+        }
+        }
     }
+
+    private static let statusRowID = "home.status"
 
     private var statusIcon: some View {
         Group {

@@ -157,6 +157,9 @@ private struct SettingsContent: View {
                 }
             }
 
+            // MARK: Alerts
+            SyncStoppedAlertSection(viewModel: viewModel)
+
             // MARK: Data Types
             Section("Data Types") {
                 ForEach(HealthCategory.allCases, id: \.self) { category in
@@ -268,6 +271,59 @@ private struct SettingsContent: View {
                        String(viewModel.minIntervalSeconds), String(viewModel.batchMaxSize),
                        String(viewModel.forceFlushThreshold), String(viewModel.outboxCap)]) { _, _ in
             appState.reviewPrompt.suppressSession()
+        }
+    }
+}
+
+/// The opt-in "sync has stopped" notification: a toggle (which is where
+/// notification permission is asked) and how long a silence counts as stopped.
+struct SyncStoppedAlertSection: View {
+    let viewModel: SettingsViewModel
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        Section {
+            Toggle("Alert When Sync Stops", isOn: Binding(
+                get: { viewModel.syncAlertEnabled },
+                set: { isOn in Task { await viewModel.setSyncAlertEnabled(isOn) } }
+            ))
+            .disabled(viewModel.isChangingSyncAlert)
+            .accessibilityIdentifier("settings.syncAlert.toggle")
+            .accessibilityHint("Sends a notification when nothing has been delivered for the period you choose, or when your receiver rejects deliveries")
+
+            if viewModel.syncAlertEnabled {
+                Picker("Alert After", selection: Binding(
+                    get: { viewModel.syncAlertPeriodHours },
+                    set: { hours in Task { await viewModel.setSyncAlertPeriod(hours: hours) } }
+                )) {
+                    ForEach(SyncStoppedAlert.periodOptions, id: \.hours) { option in
+                        Text(option.label).tag(option.hours)
+                    }
+                }
+                .accessibilityIdentifier("settings.syncAlert.period")
+                .accessibilityHint("How long without a delivery before Conduit alerts you")
+            }
+
+            if viewModel.showsSyncAlertPermissionNotice {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Notifications are off for Conduit.", systemImage: "bell.slash")
+                        .foregroundStyle(.red)
+                        .font(.subheadline)
+                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                        Link("Turn On in Settings", destination: url)
+                            .font(.subheadline)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
+        } header: {
+            Text("Alerts")
+        } footer: {
+            Text("One notification when nothing has reached your receiver for this long, or when your receiver starts rejecting deliveries. It clears once a sync succeeds.")
+        }
+        .task { await viewModel.refreshSyncAlertPermission() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { Task { await viewModel.refreshSyncAlertPermission() } }
         }
     }
 }

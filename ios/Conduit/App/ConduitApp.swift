@@ -50,6 +50,7 @@ struct RootView: View {
 }
 
 private struct MainTabView: View {
+    @Environment(AppState.self) private var appState
     @State private var selectedTab = 0
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -73,6 +74,9 @@ private struct MainTabView: View {
                     Label("Settings", systemImage: "gear")
                 }
                 .accessibilityLabel("Settings tab")
+        }
+        .onChange(of: appState.homeRecoveryRequest) { _, _ in
+            selectedTab = 0
         }
     }
 }
