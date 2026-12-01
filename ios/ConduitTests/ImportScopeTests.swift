@@ -278,6 +278,44 @@ final class ImportScopeTests: XCTestCase {
         XCTAssertEqual(submitted.map(\.isImport), [false, true])
     }
 
+    /// Import rows held for the network must not use up the cap live capture
+    /// checks, or a held import would stop live sync.
+    @MainActor
+    func testImportRowsHeldAtTheCapDoNotStopLiveCapture() async throws {
+        let database = try AppDatabase.makeInMemory()
+        var webhook = WebhookConfig.makeDefault(url: "https://receiver.example/sync", bearerTokenKeychainRef: "test")
+        webhook.outboxCap = 2
+        try WebhookConfigDAO(database).save(&webhook)
+        let webhookID = try XCTUnwrap(webhook.id)
+        try DataTypeConfigDAO(database).upsert(DataTypeConfig(
+            hkTypeId: steps.identifier, enabled: true, minIntervalSeconds: nil,
+            anchorBlob: try AnchoredReader.archiveAnchor(HKQueryAnchor(fromValue: 1)),
+            lastSyncAt: nil, lastAttemptAt: nil))
+        let outbox = OutboxDAO(database)
+        let imported = try outbox.stageImport(
+            samples: [sample(steps, endMs: 1), sample(steps, endMs: 2), sample(steps, endMs: 3)],
+            hkTypeId: steps.identifier, webhookId: webhookID, isImport: true, cap: 2)
+        XCTAssertEqual(imported.inserted, 2)
+        XCTAssertTrue(imported.hitCap, "The import stays bounded by the cap")
+
+        var submitted: [Batcher.BatchResult] = []
+        let engine = SyncEngine(
+            database: database,
+            readAnchored: { _, _, _, _, _ in
+                AnchoredReader.Result(samples: [self.sample(self.steps, endMs: 10)], deletedUuids: [],
+                                      newAnchor: HKQueryAnchor(fromValue: 2))
+            },
+            bearerToken: { "token" },
+            submitUpload: { batch, _, _ in submitted.append(batch); return true },
+            importUploadsAllowed: { false }
+        )
+
+        await engine.handleObserverWake(typeIdentifier: steps.identifier)
+
+        XCTAssertNotNil(try outbox.find(hkSampleUuid: "\(steps.identifier)-10"), "The live sample is staged")
+        XCTAssertEqual(submitted.map(\.isImport), [false], "and sent while the import rows stay held")
+    }
+
     /// Live route capture (workout wake, Shortcuts) is not an import: Low Data
     /// Mode and the Wi-Fi-only switch must never hold it back.
     @MainActor

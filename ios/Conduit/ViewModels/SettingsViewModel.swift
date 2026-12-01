@@ -66,8 +66,6 @@ final class SettingsViewModel {
     var importChosenTypeIDs: Set<String> = []
     /// "Upload imports on Wi-Fi only" (`ImportUploadPolicy`). Off by default.
     private(set) var importWifiOnly = ImportUploadPolicy.load().wifiOnly
-    /// The live import is holding its uploads until the network allows them.
-    var importWaitingForNetwork = false
     var isImporting = false
     var importProgressText: String = ""
     var importStagedCount: Int = 0
@@ -821,7 +819,6 @@ final class SettingsViewModel {
         outcomeCopyRunId = nil
         defer {
             isImporting = false
-            importWaitingForNetwork = false
             importTask = nil
             // Refresh the persisted state, but keep the specific terminal copy
             // the body just set — statusText has no cancelled / queue-draining
@@ -846,7 +843,6 @@ final class SettingsViewModel {
             Task { @MainActor in
                 guard let self else { return }
                 self.importStagedCount = progress.stagedTotal
-                self.importWaitingForNetwork = progress.waitingForNetwork
                 guard !self.isCancellingImport else { return }
                 self.importProgressText = progress.waitingForNetwork
                     ? Self.waitingForNetworkText(wifiOnly: self.importWifiOnly)
