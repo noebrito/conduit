@@ -188,6 +188,9 @@ final class OnboardingViewModel {
             var config = WebhookConfig.makeDefault(url: webhookURL, bearerTokenKeychainRef: keychainRef)
             let webhookDAO = WebhookConfigDAO(appState.database)
             try webhookDAO.save(&config)
+            // A token and URL that just passed Test Connection end any 401/403
+            // pause left from before a re-run of onboarding.
+            try SyncStateDAO(appState.database).clearReceiverRejection()
         }
 
         // Clear pending onboarding state from UserDefaults

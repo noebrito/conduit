@@ -178,7 +178,10 @@ private struct InlineAccessoryView: View {
     var body: some View {
         if let snapshot {
             Label {
-                if snapshot.failedCount > 0 {
+                if snapshot.receiverRejectedStatus != nil {
+                    // One Text: the inline slot renders only the first it finds.
+                    Text(ConduitStatusSnapshot.receiverRejectedLine)
+                } else if snapshot.failedCount > 0 {
                     Text("Conduit · \(snapshot.failedCount) failed")
                 } else if let lastSyncedAt = snapshot.lastSyncedAt {
                     if #available(iOS 18, *) {

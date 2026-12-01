@@ -37,6 +37,10 @@ struct ConduitStatusSnapshot: Codable, Equatable {
     /// recent import run is not `.completed`. `nil` when there is no run or the
     /// run completed — the widget then falls back to pending/staged counts.
     var importStatusHeadline: String?
+    /// The HTTP status (401 or 403) the receiver rejected the token with, while
+    /// the app has paused sending because of it; `nil` while sending normally.
+    /// Optional so a snapshot written by an older build still decodes.
+    var receiverRejectedStatus: Int? = nil
 
     static let appGroupIdentifier = "group.dev.noebrito.Conduit"
     private static let fileName = "conduit_status_snapshot.json"
@@ -121,6 +125,9 @@ struct ConduitStatusSnapshot: Codable, Equatable {
     /// `now` is the date of the timeline entry being rendered, so the staged
     /// tally is judged against the moment the user actually sees it.
     static func secondLine(for snapshot: ConduitStatusSnapshot, now: Date, calendar: Calendar = .current) -> String {
+        if snapshot.receiverRejectedStatus != nil {
+            return receiverRejectedLine
+        }
         if snapshot.failedCount > 0 {
             return "\(snapshot.failedCount) failed"
         }
@@ -132,6 +139,10 @@ struct ConduitStatusSnapshot: Codable, Equatable {
         }
         return "Staged today \(snapshot.stagedToday(asOf: now, calendar: calendar))"
     }
+
+    /// The one line the widget shows while sending is paused because the
+    /// receiver rejected the token. Short enough for the inline slot.
+    static let receiverRejectedLine = "Token rejected · paused"
 
     /// Age text with minute granularity at best, for the pre-iOS 18 fallback:
     /// "less than a minute", "5 min", "3 hr".
@@ -193,6 +204,9 @@ struct ConduitStatusSnapshot: Codable, Equatable {
     /// vibrant (desaturated) mode, so the symbol — never a tint color — must
     /// carry the state.
     static func symbolName(for snapshot: ConduitStatusSnapshot) -> String {
+        if snapshot.receiverRejectedStatus != nil {
+            return "lock.slash"
+        }
         if snapshot.failedCount > 0 || snapshot.syncStatus == .error {
             return "exclamationmark.triangle"
         }
@@ -204,7 +218,8 @@ struct ConduitStatusSnapshot: Codable, Equatable {
 
     /// Whether moving from `previous` to `next` is a state-*class* change: an
     /// error appearing/clearing, the import headline changing, the failed count
-    /// crossing zero, or the very first sync leaving `.idle`. A class change is
+    /// crossing zero, sending pausing or resuming on a rejected token, or the
+    /// very first sync leaving `.idle`. A class change is
     /// written and reloaded at once, wherever it lands. A stamp or count change
     /// alone is not a class change; whether a new stamp earns a reload is
     /// `reloadDecision`'s call, not this one's.
@@ -225,6 +240,7 @@ struct ConduitStatusSnapshot: Codable, Equatable {
             || hadFailures != hasFailures
             || wasIdle != isIdle
             || previous.importStatusHeadline != next.importStatusHeadline
+            || (previous.receiverRejectedStatus != nil) != (next.receiverRejectedStatus != nil)
     }
 
     /// The shortest gap between two reloads a *background* stamp change may

@@ -380,6 +380,32 @@ struct OutboxDAO {
         }
     }
 
+    // MARK: - Retry all failed
+
+    /// Put **every** `failed` row back to `pending` with a fresh backoff, so the
+    /// normal batch flow picks it up on the next flush. Unlike the per-batch
+    /// `DeliveryLogDAO.retryBatch`, this reaches rows whose batch has aged out
+    /// of the 200 entries Activity lists (or out of the 500-row log itself).
+    /// Never deletes a reading.
+    ///
+    /// - Returns: the number of rows re-queued.
+    @discardableResult
+    func retryAllFailed() throws -> Int {
+        try database.dbWriter.write { db in
+            try db.execute(
+                sql: """
+                    UPDATE outbox
+                    SET state = 'pending',
+                        attempt_count = 0,
+                        next_attempt_at = NULL,
+                        last_error = NULL
+                    WHERE state = 'failed'
+                    """
+            )
+            return db.changesCount
+        }
+    }
+
     // MARK: - Purge (one-time remediation)
 
     /// Delete **every** outbox row regardless of state (pending, inflight, sent,

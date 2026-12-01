@@ -610,6 +610,39 @@ actor SyncEngine {
         }
     }
 
+    /// "Retry all failed": put every failed reading back in the normal batch
+    /// flow, then flush. Returns how many readings were re-queued.
+    @discardableResult
+    func retryAllFailed() async -> Int {
+        let requeued: Int
+        do {
+            requeued = try outboxDAO.retryAllFailed()
+        } catch {
+            logger.error("retryAllFailed error: \(error.localizedDescription, privacy: .public)")
+            return 0
+        }
+        if requeued > 0 { await flushNow() }
+        return requeued
+    }
+
+    /// Lift a 401/403 pause (the token or URL was just changed, or Test
+    /// Connection passed) and flush what it held back. Returns whether a pause
+    /// was in effect.
+    @discardableResult
+    func resumeAfterReceiverChange() async -> Bool {
+        let cleared: Bool
+        do {
+            cleared = try SyncStateDAO(database).clearReceiverRejection()
+        } catch {
+            logger.error("resumeAfterReceiverChange error: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+        guard cleared else { return false }
+        logger.info("Receiver rejection cleared; resuming delivery")
+        await flushNow()
+        return true
+    }
+
     /// A bounded read must never establish a type's initial forward anchor:
     /// later anchored reads drop the date floor and could upload pre-existing
     /// backdated records. Initialization stays on the normal observer path.
@@ -781,6 +814,14 @@ actor SyncEngine {
                   let credential = token(), !credential.isEmpty else { return nil as (WebhookConfig, String)? }
             return (webhook, credential)
         }), let webhookID = webhook.id else { return 0 }
+        // The receiver rejected the token (401/403): every batch would meet the
+        // same answer, so send nothing and leave the readings pending until the
+        // user saves a new token or URL or Test Connection passes. Not a
+        // successful sync either, so no "last synced" stamp.
+        if let rejection = try SyncStateDAO(database).receiverRejection() {
+            logger.info("flush: paused, receiver rejected the token (HTTP \(rejection.httpStatus))")
+            return 0
+        }
         // Reclaim any batch that's been `.inflight` long enough to be stuck
         // rather than genuinely still uploading (see `staleInflightTimeout`),
         // BEFORE draining — so a reclaimed row is immediately eligible for the

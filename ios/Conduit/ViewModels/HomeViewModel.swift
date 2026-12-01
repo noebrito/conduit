@@ -31,6 +31,12 @@ final class HomeViewModel {
     var stagedTodayCount: Int { appState.status.stagedToday(asOf: Date()) }
     var pendingCount: Int { appState.status.pending }
     var failedCount: Int { appState.status.failed }
+    /// The one-line explanation shown while sending is paused because the
+    /// receiver rejected the token; `nil` while sending normally.
+    var receiverRejectedLine: String? {
+        appState.status.receiverRejection.map { Self.receiverRejectedLine(httpStatus: $0.httpStatus) }
+    }
+    private(set) var isRetryingFailed = false
 
     private let appState: AppState
 
@@ -51,6 +57,20 @@ final class HomeViewModel {
         // the stamp lands synchronously (an empty-but-successful sync) or later
         // on the background URLSession completion.
         await appState.syncEngine.flushNow()
+    }
+
+    /// "Retry All" on the Failed row: every failed reading goes back to the
+    /// normal batch flow and a flush starts.
+    @MainActor
+    func retryAllFailed() async {
+        appState.reviewPrompt.suppressSession()
+        isRetryingFailed = true
+        defer { isRetryingFailed = false }
+        await appState.syncEngine.retryAllFailed()
+    }
+
+    static func receiverRejectedLine(httpStatus: Int) -> String {
+        "Your receiver rejected the token (HTTP \(httpStatus)). Sending is paused and readings stay queued until you update the token or URL in Settings."
     }
 
     // MARK: - Private
@@ -88,6 +108,8 @@ final class HomeViewModel {
         let todayStart: Date
         let lastSynced: Date?
         let status: SyncStatus
+        /// Set while sending is paused because the receiver answered 401/403.
+        var receiverRejection: SyncStateDAO.ReceiverRejection? = nil
 
         /// The staged tally as of `now`, which is 0 once the local day has moved
         /// on from the one it was counted for. This snapshot is only recomputed
@@ -140,12 +162,14 @@ final class HomeViewModel {
             today: today,
             todayStart: todayStart,
             lastSynced: lastSynced,
-            status: status
+            status: status,
+            receiverRejection: try SyncStateDAO.receiverRejection(db)
         )
     }
 
     var syncStatusLabel: String {
         if isSyncing { return "Syncing…" }
+        if appState.status.receiverRejection != nil { return "Sending paused" }
         switch syncStatus {
         case .idle: return "No syncs yet"
         case .synced(let date):
@@ -158,6 +182,7 @@ final class HomeViewModel {
 
     var statusIsError: Bool {
         if isSyncing { return false }
+        if appState.status.receiverRejection != nil { return true }
         if case .error = syncStatus { return true }
         return false
     }

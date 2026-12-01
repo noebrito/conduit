@@ -251,6 +251,19 @@ private struct SettingsContent: View {
             }
         }
         .listStyle(.insetGrouped)
+        .alert(
+            "Resend Failed Readings?",
+            isPresented: Binding(
+                get: { viewModel.resendFailedOffer != nil },
+                set: { if !$0 { viewModel.declineResendFailed() } }
+            ),
+            presenting: viewModel.resendFailedOffer
+        ) { _ in
+            Button("Resend") { viewModel.resendFailed() }
+            Button("Not Now", role: .cancel) { viewModel.declineResendFailed() }
+        } message: { count in
+            Text("\(count.formatted()) reading\(count == 1 ? "" : "s") failed to deliver earlier. Send \(count == 1 ? "it" : "them") again with the new settings?")
+        }
         .onChange(of: [viewModel.webhookURL, viewModel.tokenInput,
                        String(viewModel.minIntervalSeconds), String(viewModel.batchMaxSize),
                        String(viewModel.forceFlushThreshold), String(viewModel.outboxCap)]) { _, _ in
