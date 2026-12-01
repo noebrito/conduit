@@ -34,7 +34,8 @@ ios/
 │   │   │                ObserverCoordinator, AnchoredReader,
 │   │   │                WorkoutRouteReader (GPS routes),
 │   │   │                HistoryAccessProbe (iOS 27 limited-history floors)
-│   │   ├── Sync/        SyncEngine, ShortcutSync, Throttle, Batcher
+│   │   ├── Sync/        SyncEngine, ShortcutSync, Throttle, Batcher,
+│   │   │                SyncStoppedAlert (opt-in sync-stopped notification)
 │   │   ├── Networking/  Uploader, BackgroundSession, BackoffPolicy,
 │   │   │                WebhookTester (foreground Test Connection probe)
 │   │   ├── Storage/     Database (GRDB) + DAOs, incl. DeliveryLogDAO
@@ -46,7 +47,7 @@ ios/
 │   │   ├── Onboarding/  Welcome → Webhook setup → Data Type picker → HK
 │   │   │                permission trigger
 │   │   ├── Home/        Status line, sample counts, Sync Now
-│   │   ├── Settings/    Webhook/Sync/Data Types/About + HK permissions detail,
+│   │   ├── Settings/    Webhook/Sync/Alerts/Data Types/About + HK permissions detail,
 │   │   │                Support Conduit (tip jar)
 │   │   ├── Activity/    Reverse-chrono delivery log + batch detail
 │   │   └── Shared/      MaskedTokenField, WebhookTestView
