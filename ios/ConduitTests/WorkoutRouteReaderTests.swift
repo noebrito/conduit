@@ -313,8 +313,8 @@ final class WorkoutRouteStagingTests: XCTestCase {
     func testRestagingTheSameRouteIsANoOp() throws {
         let sample = routeSample(uuid: "AAAAAAAA-0000-0000-0000-000000000001")
 
-        let first = try outbox.stageImport(samples: [sample], hkTypeId: routeTypeID, webhookId: webhookId)
-        let second = try outbox.stageImport(samples: [sample], hkTypeId: routeTypeID, webhookId: webhookId)
+        let first = try outbox.stageImport(samples: [sample], hkTypeId: routeTypeID, webhookId: webhookId, isImport: false)
+        let second = try outbox.stageImport(samples: [sample], hkTypeId: routeTypeID, webhookId: webhookId, isImport: false)
 
         XCTAssertEqual(first.inserted, 1)
         XCTAssertEqual(second.inserted, 0, "a re-read route is ignored, not duplicated")
@@ -331,7 +331,8 @@ final class WorkoutRouteStagingTests: XCTestCase {
         _ = try outbox.stageImport(
             samples: [routeSample(uuid: "AAAAAAAA-0000-0000-0000-000000000003")],
             hkTypeId: routeTypeID,
-            webhookId: webhookId
+            webhookId: webhookId,
+            isImport: false
         )
 
         XCTAssertEqual(try configDAO.find(hkTypeId: routeTypeID)?.anchorBlob, anchorBefore)

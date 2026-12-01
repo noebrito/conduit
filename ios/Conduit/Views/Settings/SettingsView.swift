@@ -525,7 +525,7 @@ private struct ImportHistoryView: View {
                     "End date",
                     selection: Binding(
                         get: { viewModel.effectiveImportEndDate },
-                        set: { viewModel.importEndDate = $0 }
+                        set: { viewModel.setImportEndDate($0) }
                     ),
                     in: viewModel.importEndLowerBound...Date(),
                     displayedComponents: .date

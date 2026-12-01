@@ -1,5 +1,6 @@
 import XCTest
 import GRDB
+import HealthKit
 @testable import Conduit
 
 /// Import History's scope controls: the chosen data types and end date reach
@@ -157,7 +158,7 @@ final class ImportScopeTests: XCTestCase {
 
         XCTAssertTrue(viewModel.importAllTypes, "Every enabled type is the default")
         XCTAssertEqual(Set(viewModel.importTypes.map(\.identifier)), [steps.identifier, hrv.identifier])
-        XCTAssertNil(viewModel.importUpperBound, "The end date defaults to now")
+        XCTAssertNil(viewModel.importUpperBound(), "The end date defaults to now")
 
         viewModel.importAllTypes = false
         XCTAssertFalse(viewModel.canStartImport, "Choosing none leaves nothing to import")
@@ -172,6 +173,25 @@ final class ImportScopeTests: XCTestCase {
         viewModel.importEndDate = Date(timeIntervalSince1970: 1_600_000_000)
         XCTAssertEqual(viewModel.effectiveImportEndDate,
                        Calendar.current.startOfDay(for: viewModel.customImportStart))
+    }
+
+    /// The Settings view model lives as long as the app process, which can be
+    /// days; an untouched end date must still mean now when the import starts.
+    func testUntouchedEndDateMeansNowWhenTheImportStartsNotWhenTheScreenWasBuilt() throws {
+        let viewModel = SettingsViewModel(
+            appState: AppState(database: try AppDatabase.makeInMemory()),
+            historyAccessProbe: NoFloorsProbe()
+        )
+        let threeDaysLater = Date().addingTimeInterval(3 * 86_400)
+        XCTAssertNil(viewModel.importUpperBound(now: threeDaysLater))
+
+        viewModel.setImportEndDate(Date())
+        XCTAssertNil(viewModel.importUpperBound(now: threeDaysLater), "Picking today also means up to now")
+
+        let lastWeek = Date().addingTimeInterval(-7 * 86_400)
+        viewModel.setImportEndDate(lastWeek)
+        XCTAssertEqual(viewModel.importUpperBound(now: threeDaysLater),
+                       Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: lastWeek)))
     }
 
     func testUpperBoundIsTheEndOfTheChosenDayOrNowForToday() {
@@ -220,7 +240,7 @@ final class ImportScopeTests: XCTestCase {
     func testBatchesNeverMixImportAndLiveRows() throws {
         let (database, webhookID) = try makeDatabase()
         let outbox = OutboxDAO(database)
-        try outbox.stageImport(samples: [sample(steps, endMs: 1)], hkTypeId: steps.identifier, webhookId: webhookID)
+        try outbox.stageImport(samples: [sample(steps, endMs: 1)], hkTypeId: steps.identifier, webhookId: webhookID, isImport: true)
         try outbox.enqueue(sample: sample(steps, endMs: 2), hkTypeId: steps.identifier, webhookId: webhookID)
 
         let batcher = Batcher(database: database)
@@ -236,7 +256,7 @@ final class ImportScopeTests: XCTestCase {
     func testFlushHoldsImportRowsWhileTheNetworkDisallowsThem() async throws {
         let (database, webhookID) = try makeDatabase()
         let outbox = OutboxDAO(database)
-        try outbox.stageImport(samples: [sample(steps, endMs: 1)], hkTypeId: steps.identifier, webhookId: webhookID)
+        try outbox.stageImport(samples: [sample(steps, endMs: 1)], hkTypeId: steps.identifier, webhookId: webhookID, isImport: true)
         try outbox.enqueue(sample: sample(steps, endMs: 2), hkTypeId: steps.identifier, webhookId: webhookID)
 
         var allowed = false
@@ -256,6 +276,39 @@ final class ImportScopeTests: XCTestCase {
         allowed = true
         await engine.flushNow()
         XCTAssertEqual(submitted.map(\.isImport), [false, true])
+    }
+
+    /// Live route capture (workout wake, Shortcuts) is not an import: Low Data
+    /// Mode and the Wi-Fi-only switch must never hold it back.
+    @MainActor
+    func testLiveCapturedRoutesSendWhileImportUploadsAreHeld() async throws {
+        let database = try AppDatabase.makeInMemory()
+        var webhook = WebhookConfig.makeDefault(url: "https://receiver.example/sync", bearerTokenKeychainRef: "test")
+        try WebhookConfigDAO(database).save(&webhook)
+        try DataTypeConfigDAO(database).upsert(DataTypeConfig(
+            hkTypeId: HealthDataType.workoutRoute.identifier, enabled: true, minIntervalSeconds: nil,
+            anchorBlob: nil, lastSyncAt: nil, lastAttemptAt: nil))
+        let workout = HKWorkout(activityType: .running, start: Date().addingTimeInterval(-600), end: Date())
+        var route = Conduit_V1_Sample()
+        route.uuid = "live-route"
+        route.startUnixMs = Int64(workout.startDate.timeIntervalSince1970 * 1000)
+        route.endUnixMs = Int64(workout.endDate.timeIntervalSince1970 * 1000)
+        route.route.workoutUuid = workout.uuid.uuidString
+
+        var submitted: [Batcher.BatchResult] = []
+        let engine = SyncEngine(
+            database: database,
+            scanWorkouts: { _, _, _ in [workout] },
+            readRoutes: { _ in [route] },
+            bearerToken: { "token" },
+            submitUpload: { batch, _, _ in submitted.append(batch); return true },
+            importUploadsAllowed: { false }
+        )
+
+        _ = await engine.syncFromShortcut()
+
+        XCTAssertEqual(submitted.map(\.isImport), [false], "The live route is sent, as a live batch")
+        XCTAssertEqual(try OutboxDAO(database).count(state: .pending), 0, "Nothing is held")
     }
 
     // MARK: - Idle timer

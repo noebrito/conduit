@@ -57,9 +57,10 @@ final class SettingsViewModel {
     // Import history (explicit opt-in)
     var importRange: ImportRange = .last30Days
     var customImportStart: Date = Calendar.current.date(byAdding: .month, value: -6, to: Date()) ?? Date()
-    /// The last day to import. Defaults to today (= up to now); it can't be
-    /// earlier than the start date (`effectiveImportEndDate`).
-    var importEndDate: Date = Date()
+    /// The last day to import; `nil` (the default) means up to now, read when
+    /// the import starts. It can't be earlier than the start date
+    /// (`effectiveImportEndDate`).
+    var importEndDate: Date?
     /// "Data types": every enabled type (the default), or only `importChosenTypeIDs`.
     var importAllTypes = true
     var importChosenTypeIDs: Set<String> = []
@@ -305,7 +306,7 @@ final class SettingsViewModel {
             importAllTypes = run.chosenTypeIDs == nil
             importChosenTypeIDs = run.chosenTypeIDs ?? []
             // The stored bound is the start of the day after the chosen one.
-            importEndDate = run.rangeEnd.map { $0.addingTimeInterval(-1) } ?? Date()
+            importEndDate = run.rangeEnd.map { $0.addingTimeInterval(-1) }
         }
         guard !preserveOutcome else {
             markLocalOutcomeCopy()
@@ -626,13 +627,20 @@ final class SettingsViewModel {
     /// The chosen end date, never earlier than the start date — a range change
     /// after picking an end date can't leave the window inside out.
     var effectiveImportEndDate: Date {
-        max(importEndDate, importEndLowerBound)
+        max(importEndDate ?? Date(), importEndLowerBound)
     }
 
-    /// The upper paging cursor handed to the importer: `nil` (up to now) when
-    /// the end date is today or later, otherwise the end of the chosen day.
-    var importUpperBound: Date? {
-        SettingsViewModel.importUpperBound(endDate: effectiveImportEndDate, now: Date())
+    /// Picking today means up to now, not up to the moment it was picked.
+    func setImportEndDate(_ date: Date) {
+        importEndDate = Calendar.current.isDateInToday(date) ? nil : date
+    }
+
+    /// The upper paging cursor handed to the importer: `nil` (up to `now`)
+    /// when no end date is chosen or it is today or later, otherwise the end of
+    /// the chosen day.
+    func importUpperBound(now: Date = Date()) -> Date? {
+        guard let importEndDate else { return nil }
+        return SettingsViewModel.importUpperBound(endDate: max(importEndDate, importEndLowerBound), now: now)
     }
 
     static func importUpperBound(endDate: Date, now: Date, calendar: Calendar = .current) -> Date? {
@@ -854,7 +862,7 @@ final class SettingsViewModel {
             outcome = await runner.start(
                 range: importRange,
                 since: importStartDate,
-                until: importUpperBound,
+                until: importUpperBound(),
                 types: types,
                 chosenTypeIDs: importAllTypes ? nil : Set(types.map(\.identifier)),
                 onProgress: onProgress

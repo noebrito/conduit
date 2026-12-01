@@ -303,6 +303,7 @@ struct OutboxDAO {
         samples: [Conduit_V1_Sample],
         hkTypeId: String,
         webhookId: Int64,
+        isImport: Bool,
         cap: Int? = nil,
         syncedAt: Date = Date()
     ) throws -> (inserted: Int, hitCap: Bool) {
@@ -322,7 +323,7 @@ struct OutboxDAO {
                     webhookId: webhookId,
                     createdAt: syncedAt,
                     bumpTally: false,
-                    isImport: true
+                    isImport: isImport
                 )
                 if inserted {
                     insertedCount += 1

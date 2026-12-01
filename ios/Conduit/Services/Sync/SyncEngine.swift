@@ -323,7 +323,7 @@ actor SyncEngine {
             return (0, false)
         }
         let staged = try outboxDAO.stageImport(samples: samples,
-            hkTypeId: HealthDataType.workoutRoute.identifier, webhookId: webhookID, cap: cap)
+            hkTypeId: HealthDataType.workoutRoute.identifier, webhookId: webhookID, isImport: false, cap: cap)
         if !staged.hitCap { workoutsWithCapturedRoute.insert(workout.uuid.uuidString) }
         return staged
     }
@@ -447,6 +447,7 @@ actor SyncEngine {
                     samples: samples,
                     hkTypeId: typeIdentifier,
                     webhookId: webhookID,
+                    isImport: true,
                     cap: webhook.outboxCap
                 )
             },
@@ -536,6 +537,7 @@ actor SyncEngine {
                     samples: samples,
                     hkTypeId: routeTypeID,
                     webhookId: webhookID,
+                    isImport: true,
                     cap: webhook.outboxCap
                 )
                 if result.hitCap {
@@ -559,6 +561,7 @@ actor SyncEngine {
                         samples: samples,
                         hkTypeId: routeTypeID,
                         webhookId: webhookID,
+                        isImport: true,
                         cap: webhook.outboxCap
                     )
                     result.inserted += retried.inserted
