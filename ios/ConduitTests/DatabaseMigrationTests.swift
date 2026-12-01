@@ -208,4 +208,36 @@ final class DatabaseMigrationTests: XCTestCase {
         XCTAssertEqual(try DataTypeConfigDAO(reopened).find(hkTypeId: identifier), expected)
         XCTAssertEqual(try OutboxDAO(reopened).totalCount(), 0)
     }
+
+    func testDeliveryDetailMigrationKeepsExistingEntriesAsNotRecorded() throws {
+        let writer = try DatabaseQueue()
+        let migrator = try AppDatabase.makeInMemory().migrator
+        try migrator.migrate(writer, upTo: "v14-import-scope")
+        try writer.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO delivery_log (batch_id, sent_at, http_status, sample_count, accepted, deduped)
+                    VALUES ('old-batch', ?, 200, 12, 12, 0)
+                    """,
+                arguments: [Date(timeIntervalSince1970: 1_700_000_000)]
+            )
+        }
+
+        let upgraded = try AppDatabase(writer)
+        let columns = try upgraded.dbWriter.read { db in try Set(db.columns(in: "delivery_log").map(\.name)) }
+        XCTAssertTrue(columns.contains("type_counts"))
+        XCTAssertTrue(columns.contains("receiver_reply"))
+
+        let entry = try XCTUnwrap(DeliveryLogDAO(upgraded).latest())
+        XCTAssertEqual(entry.batchId, "old-batch")
+        XCTAssertEqual(entry.sampleCount, 12)
+        XCTAssertEqual(entry.accepted, 12)
+        XCTAssertNil(entry.typeCounts, "An entry from before v15 has no counts: unknown, not empty")
+        XCTAssertNil(entry.receiverReply)
+        XCTAssertEqual(
+            ActivityLogViewModel.typeBreakdown(recorded: entry.typeCounts, liveRows: [:], sampleCount: entry.sampleCount),
+            .notRecorded,
+            "A delivered pre-v15 batch must say its types were not recorded, never show an empty list"
+        )
+    }
 }

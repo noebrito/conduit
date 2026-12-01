@@ -26,7 +26,9 @@ final class UploaderResponseTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func insertInflightRow(uuid: String, batchID: String, attempt: Int = 0) throws {
+    private func insertInflightRow(
+        uuid: String, batchID: String, attempt: Int = 0, type: String = "HKQuantityTypeIdentifierHeartRate"
+    ) throws {
         try db.dbWriter.write { grdb in
             var s = Conduit_V1_Sample(); s.uuid = uuid
             let payload = (try? s.jsonUTF8Data()) ?? Data()
@@ -35,9 +37,9 @@ final class UploaderResponseTests: XCTestCase {
                     INSERT INTO outbox
                         (webhook_id, hk_sample_uuid, hk_type_id, payload_blob,
                          created_at, state, batch_id, attempt_count)
-                    VALUES (?, ?, 'HKQuantityTypeIdentifierHeartRate', ?, ?, 'inflight', ?, ?)
+                    VALUES (?, ?, ?, ?, ?, 'inflight', ?, ?)
                     """,
-                arguments: [webhookID, uuid, payload, Date(), batchID, attempt]
+                arguments: [webhookID, uuid, type, payload, Date(), batchID, attempt]
             )
         }
     }
@@ -215,4 +217,198 @@ final class UploaderResponseTests: XCTestCase {
         XCTAssertEqual(row.state, .failed)
         XCTAssertEqual(row.lastError, "HTTP 400: bad request")
     }
+
+    // MARK: - Per-type counts and the receiver's reply are kept on the log entry
+
+    private let steps = "HKQuantityTypeIdentifierStepCount"
+    private let heartRate = "HKQuantityTypeIdentifierHeartRate"
+
+    private func logEntry(batchID: String) throws -> DeliveryLogEntry {
+        try XCTUnwrap(db.dbWriter.read { grdb in
+            try DeliveryLogEntry.filter(Column("batch_id") == batchID).fetchOne(grdb)
+        })
+    }
+
+    func test_2xx_typeCountsSurviveDeletionOfDeliveredRows() throws {
+        let batchID = UUID().uuidString
+        try insertInflightRow(uuid: "hr-1", batchID: batchID, type: heartRate)
+        try insertInflightRow(uuid: "hr-2", batchID: batchID, type: heartRate)
+        try insertInflightRow(uuid: "st-1", batchID: batchID, type: steps)
+
+        try db.dbWriter.write { grdb in
+            try Uploader.commitSent(grdb, batchID: batchID, httpStatus: 200, accepted: 3, deduped: 0)
+        }
+
+        XCTAssertEqual(try OutboxDAO(db).totalCount(), 0, "Delivered rows are still deleted")
+        let entry = try logEntry(batchID: batchID)
+        XCTAssertEqual(entry.typeCounts, [heartRate: 2, steps: 1])
+        XCTAssertNil(entry.receiverReply, "A 2xx keeps no reply")
+
+        // The detail screen lists them even though the rows are gone.
+        XCTAssertEqual(
+            ActivityLogViewModel.typeBreakdown(recorded: entry.typeCounts, liveRows: [:], sampleCount: entry.sampleCount),
+            .counts([.init(typeId: heartRate, count: 2), .init(typeId: steps, count: 1)])
+        )
+    }
+
+    func test_permanent4xx_recordsTypeCountsAndReceiverReply() throws {
+        let batchID = UUID().uuidString
+        try insertInflightRow(uuid: "st-1", batchID: batchID, type: steps)
+        let reply = ReceiverReply.excerpt(from: Data(#"{"error":"field value_double missing"}"#.utf8))
+
+        try db.dbWriter.write { grdb in
+            try Uploader.commitFailed(
+                grdb, batchID: batchID, httpStatus: 422, error: "HTTP 422: unprocessable entity", receiverReply: reply
+            )
+        }
+
+        XCTAssertEqual(try outboxRow(uuid: "st-1")?.state, .failed)
+        let entry = try logEntry(batchID: batchID)
+        XCTAssertEqual(entry.httpStatus, 422)
+        XCTAssertEqual(entry.errorMessage, "HTTP 422: unprocessable entity")
+        XCTAssertEqual(entry.receiverReply, #"{"error":"field value_double missing"}"#)
+        XCTAssertEqual(entry.typeCounts, [steps: 1])
+    }
+
+    func test_retryable5xx_recordsReceiverReplyAndCounts() throws {
+        let batchID = UUID().uuidString
+        try insertInflightRow(uuid: "hr-1", batchID: batchID, type: heartRate)
+
+        try db.dbWriter.write { grdb in
+            try Uploader.commitRetry(
+                grdb, batchID: batchID, error: "HTTP 503: service unavailable", retryAfter: nil,
+                httpStatus: 503, receiverReply: "maintenance until 10:00"
+            )
+        }
+
+        XCTAssertEqual(try outboxRow(uuid: "hr-1")?.state, .pending)
+        let entry = try logEntry(batchID: batchID)
+        XCTAssertEqual(entry.receiverReply, "maintenance until 10:00")
+        XCTAssertEqual(entry.typeCounts, [heartRate: 1])
+    }
+
+    func test_rejected401_recordsReceiverReply() throws {
+        let batchID = UUID().uuidString
+        try insertInflightRow(uuid: "hr-1", batchID: batchID, type: heartRate)
+
+        try db.dbWriter.write { grdb in
+            try Uploader.commitRejected(
+                grdb, batchID: batchID, httpStatus: 401, error: "HTTP 401: unauthorized",
+                receiverReply: "token revoked", pausesSending: false
+            )
+        }
+
+        let entry = try logEntry(batchID: batchID)
+        XCTAssertEqual(entry.receiverReply, "token revoked")
+        XCTAssertEqual(entry.typeCounts, [heartRate: 1])
+    }
+
+    // MARK: - ReceiverReply excerpt
+
+    func test_replyExcerpt_blankOrAbsentIsNil() {
+        XCTAssertNil(ReceiverReply.excerpt(from: nil))
+        XCTAssertNil(ReceiverReply.excerpt(from: Data()))
+        XCTAssertNil(ReceiverReply.excerpt(from: Data("  \n\t ".utf8)))
+    }
+
+    func test_replyExcerpt_shortReplyIsKeptVerbatimTrimmed() {
+        XCTAssertEqual(ReceiverReply.excerpt(from: Data("  bad token\n".utf8)), "bad token")
+        XCTAssertEqual(ReceiverReply.excerpt(from: Data("line 1\r\nline 2".utf8)), "line 1\nline 2")
+    }
+
+    func test_replyExcerpt_longReplyIsCutToTheLimit() throws {
+        let long = String(repeating: "abcdefghij", count: 200) // 2,000 characters
+        let excerpt = try XCTUnwrap(ReceiverReply.excerpt(from: Data(long.utf8)))
+        XCTAssertEqual(excerpt.count, ReceiverReply.maxCharacters)
+        XCTAssertTrue(excerpt.hasSuffix("…"))
+        XCTAssertTrue(long.hasPrefix(String(excerpt.dropLast())))
+
+        let exact = String(repeating: "x", count: ReceiverReply.maxCharacters)
+        XCTAssertEqual(ReceiverReply.excerpt(from: Data(exact.utf8)), exact, "A reply at the limit is not cut")
+    }
+
+    func test_replyExcerpt_hugeBodyIsCutAndControlCharactersDropped() throws {
+        var body = Data("err\u{0}or\u{7}: ".utf8)
+        body.append(Data(repeating: UInt8(ascii: "z"), count: 1_000_000))
+        let excerpt = try XCTUnwrap(ReceiverReply.excerpt(from: body))
+        XCTAssertTrue(excerpt.hasPrefix("error: zzz"))
+        XCTAssertLessThanOrEqual(excerpt.count, ReceiverReply.maxCharacters)
+        XCTAssertTrue(excerpt.hasSuffix("…"))
+    }
+
+    func test_replyExcerpt_invalidUTF8IsReplacedNotDropped() throws {
+        let excerpt = try XCTUnwrap(ReceiverReply.excerpt(from: Data([0x6F, 0x6B, 0xFF, 0x21])))
+        XCTAssertEqual(excerpt, "ok\u{FFFD}!")
+    }
+
+    // MARK: - Samples by Type section
+
+    func test_typeBreakdown_olderEntryWithoutCountsSaysNotRecorded() {
+        XCTAssertEqual(
+            ActivityLogViewModel.typeBreakdown(recorded: nil, liveRows: [:], sampleCount: 12),
+            .notRecorded
+        )
+    }
+
+    func test_typeBreakdown_olderFailedEntryFallsBackToItsOutboxRows() {
+        XCTAssertEqual(
+            ActivityLogViewModel.typeBreakdown(recorded: nil, liveRows: [steps: 4], sampleCount: 4),
+            .counts([.init(typeId: steps, count: 4)])
+        )
+    }
+
+    func test_typeBreakdown_emptyBatchIsHidden() {
+        XCTAssertEqual(ActivityLogViewModel.typeBreakdown(recorded: [:], liveRows: [:], sampleCount: 0), .hidden)
+        XCTAssertEqual(ActivityLogViewModel.typeBreakdown(recorded: nil, liveRows: [:], sampleCount: 0), .hidden)
+    }
+
+    // MARK: - Test Connection keeps the receiver's reply
+
+    func test_testConnection_non2xxKeepsReceiverReply() async throws {
+        StubReplyProtocol.status = 422
+        StubReplyProtocol.body = Data(#"{"error":"schema_version v1 not accepted"}"#.utf8)
+        URLProtocol.registerClass(StubReplyProtocol.self)
+        defer { URLProtocol.unregisterClass(StubReplyProtocol.self) }
+
+        let result = await WebhookTester.test(url: "https://receiver.invalid/hook", token: "t")
+
+        XCTAssertFalse(result.isSuccess)
+        XCTAssertEqual(result.statusCode, 422)
+        XCTAssertEqual(result.receiverReply, #"{"error":"schema_version v1 not accepted"}"#)
+    }
+
+    func test_testConnection_2xxKeepsNoReply() async throws {
+        StubReplyProtocol.status = 200
+        StubReplyProtocol.body = Data(#"{"accepted":0,"deduped":0}"#.utf8)
+        URLProtocol.registerClass(StubReplyProtocol.self)
+        defer { URLProtocol.unregisterClass(StubReplyProtocol.self) }
+
+        let result = await WebhookTester.test(url: "https://receiver.invalid/hook", token: "t")
+
+        XCTAssertTrue(result.isSuccess)
+        XCTAssertNil(result.receiverReply)
+    }
+}
+
+/// Answers every request to `receiver.invalid` with a fixed status and body.
+private final class StubReplyProtocol: URLProtocol {
+    nonisolated(unsafe) static var status = 200
+    nonisolated(unsafe) static var body = Data()
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "receiver.invalid"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: Self.status, httpVersion: "HTTP/1.1", headerFields: nil
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Self.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
