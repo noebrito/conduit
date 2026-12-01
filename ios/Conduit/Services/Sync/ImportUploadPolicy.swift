@@ -89,8 +89,10 @@ final class ImportIdleTimerGuard {
         self.setIdleTimerDisabled = setIdleTimerDisabled
     }
 
-    func update(importRunning: Bool, screenVisible: Bool) {
-        let shouldHold = importRunning && screenVisible
+    /// Holds the screen on while an import runs on screen, except while it is
+    /// only waiting for the network to allow its uploads.
+    func update(importRunning: Bool, waitingForNetwork: Bool = false, screenVisible: Bool) {
+        let shouldHold = importRunning && !waitingForNetwork && screenVisible
         guard shouldHold != isHoldingScreenOn else { return }
         isHoldingScreenOn = shouldHold
         setIdleTimerDisabled(shouldHold)

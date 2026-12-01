@@ -194,6 +194,30 @@ final class ImportScopeTests: XCTestCase {
                        Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: lastWeek)))
     }
 
+    /// The type chooser is a pushed screen, so going back re-runs the Import
+    /// History screen's load; a paused run's choices are restored only once.
+    func testReturningFromTheChooserKeepsTheScreensChoices() throws {
+        let (database, _) = try makeDatabase()
+        let dao = ImportProgressDAO(database)
+        try dao.beginRun(runId: "r1", rangeId: ImportRange.allTime.rawValue, rangeStart: nil, typesTotal: 2)
+        try dao.finishRun(status: .interrupted, stopCause: .userCancelled)
+        let viewModel = SettingsViewModel(appState: AppState(database: database), historyAccessProbe: NoFloorsProbe())
+
+        viewModel.loadImportState()
+        XCTAssertEqual(viewModel.importRange, .allTime, "The paused run's choices are restored")
+        XCTAssertTrue(viewModel.importAllTypes)
+
+        let lastWeek = Date().addingTimeInterval(-7 * 86_400)
+        viewModel.importAllTypes = false
+        viewModel.importChosenTypeIDs = [hrv.identifier]
+        viewModel.setImportEndDate(lastWeek)
+        viewModel.loadImportState()
+
+        XCTAssertFalse(viewModel.importAllTypes)
+        XCTAssertEqual(viewModel.importChosenTypeIDs, [hrv.identifier])
+        XCTAssertEqual(viewModel.importEndDate, lastWeek)
+    }
+
     func testUpperBoundIsTheEndOfTheChosenDayOrNowForToday() {
         let calendar = Calendar(identifier: .gregorian)
         let now = Date(timeIntervalSince1970: 1_750_000_000)
@@ -276,6 +300,71 @@ final class ImportScopeTests: XCTestCase {
         allowed = true
         await engine.flushNow()
         XCTAssertEqual(submitted.map(\.isImport), [false, true])
+    }
+
+    /// Import rows held for the network are the user's choice, not undelivered
+    /// live data: an otherwise empty flush still counts as synced.
+    @MainActor
+    func testHeldImportRowsDoNotStopTheLastSyncedStamp() async throws {
+        let (database, webhookID) = try makeDatabase()
+        try OutboxDAO(database).stageImport(samples: [sample(steps, endMs: 1)], hkTypeId: steps.identifier,
+                                            webhookId: webhookID, isImport: true)
+        var allowed = false
+        let engine = SyncEngine(
+            database: database,
+            bearerToken: { "token" },
+            submitUpload: { _, _, _ in true },
+            importUploadsAllowed: { allowed }
+        )
+
+        await engine.flushNow()
+        XCTAssertNotNil(try SyncStateDAO(database).lastSyncedAt())
+
+        try SyncStateDAO(database).setLastSyncedAt(Date(timeIntervalSince1970: 0))
+        allowed = true
+        await engine.flushNow()
+        await engine.flushNow()
+        XCTAssertEqual(try SyncStateDAO(database).lastSyncedAt(), Date(timeIntervalSince1970: 0),
+                       "Once the import may send, its undelivered rows count again")
+    }
+
+    /// Held import rows can't be sent, so they mustn't force observer-wake
+    /// flushes past the min-interval gate.
+    @MainActor
+    func testHeldImportRowsDoNotForceObserverFlushes() async throws {
+        let database = try AppDatabase.makeInMemory()
+        var webhook = WebhookConfig.makeDefault(url: "https://receiver.example/sync", bearerTokenKeychainRef: "test")
+        webhook.minIntervalSeconds = 3_600
+        webhook.forceFlushThreshold = 2
+        try WebhookConfigDAO(database).save(&webhook)
+        let webhookID = try XCTUnwrap(webhook.id)
+        try DataTypeConfigDAO(database).upsert(DataTypeConfig(
+            hkTypeId: steps.identifier, enabled: true, minIntervalSeconds: nil,
+            anchorBlob: try AnchoredReader.archiveAnchor(HKQueryAnchor(fromValue: 1)),
+            lastSyncAt: nil, lastAttemptAt: nil))
+        try OutboxDAO(database).stageImport(
+            samples: [sample(steps, endMs: 1), sample(steps, endMs: 2), sample(steps, endMs: 3)],
+            hkTypeId: steps.identifier, webhookId: webhookID, isImport: true)
+
+        var wake = 0
+        var submitted = 0
+        let engine = SyncEngine(
+            database: database,
+            readAnchored: { _, _, _, _, _ in
+                wake += 1
+                return AnchoredReader.Result(samples: [self.sample(self.steps, endMs: Int64(100 + wake))],
+                                             deletedUuids: [], newAnchor: HKQueryAnchor(fromValue: 1 + wake))
+            },
+            bearerToken: { "token" },
+            submitUpload: { _, _, _ in submitted += 1; return true },
+            importUploadsAllowed: { false }
+        )
+
+        await engine.handleObserverWake(typeIdentifier: steps.identifier)
+        await engine.handleObserverWake(typeIdentifier: steps.identifier)
+
+        XCTAssertEqual(wake, 2)
+        XCTAssertEqual(submitted, 1, "The second wake waits for the min interval")
     }
 
     /// Import rows held for the network must not use up the cap live capture
@@ -380,6 +469,19 @@ final class ImportScopeTests: XCTestCase {
 
         guardian.release()
         XCTAssertEqual(calls.count, 6, "Releasing what isn't held changes nothing")
+    }
+
+    func testIdleTimerIsGivenBackWhileTheImportWaitsForTheNetwork() {
+        var calls: [Bool] = []
+        let guardian = ImportIdleTimerGuard { calls.append($0) }
+
+        guardian.update(importRunning: true, waitingForNetwork: false, screenVisible: true)
+        guardian.update(importRunning: true, waitingForNetwork: true, screenVisible: true)
+        XCTAssertEqual(calls, [true, false], "A wait for Wi-Fi lets the screen lock")
+        XCTAssertFalse(guardian.isHoldingScreenOn)
+
+        guardian.update(importRunning: true, waitingForNetwork: false, screenVisible: true)
+        XCTAssertEqual(calls, [true, false, true], "Uploading again holds the screen on again")
     }
 
     // MARK: - Migration

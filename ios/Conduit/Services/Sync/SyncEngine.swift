@@ -217,7 +217,9 @@ actor SyncEngine {
                 await captureRecentRoutes(webhookID: webhookID, cap: webhook.outboxCap)
             }
 
-            let pendingCount = try outboxDAO.count(state: .pending)
+            // Import rows held for the network can't be sent, so they mustn't
+            // force a flush either.
+            let pendingCount = try outboxDAO.count(state: .pending, includeImportRows: importUploadsAllowed())
             guard throttle.shouldFlush(pendingCount: pendingCount) else {
                 logger.debug("Throttle gate closed (pending=\(pendingCount))")
                 return
@@ -868,6 +870,7 @@ actor SyncEngine {
         }
 
         let deviceID = keychain.deviceID
+        let importsAllowed = importUploadsAllowed()
         // `webhook` is the snapshot the submit step below revalidates, so the
         // exclusion always matches the URL the batch is actually sent to.
         guard let batch = try batcher.buildBatch(
@@ -875,7 +878,7 @@ actor SyncEngine {
             limit: webhook.batchMaxSize,
             deviceID: deviceID,
             excludingTypeIDs: DemoReceiver.blockedTypeIDs(forURL: webhook.url),
-            includeImportRows: importUploadsAllowed()
+            includeImportRows: importsAllowed
         ) else {
             logger.debug("Nothing to upload")
             // An empty flush is still a successful sync only when the outbox
@@ -888,10 +891,12 @@ actor SyncEngine {
             // so a "Synced just now" status while it sits there is misleading
             // — this is what let a stuck outbox report success. When pending
             // rows exist but are all in backoff, there IS undelivered data
-            // too, so we don't claim a fresh sync either way.
+            // too, so we don't claim a fresh sync either way. Import rows the
+            // network is holding (Wi-Fi only, Low Data Mode) are the user's
+            // choice, not undelivered live data, so they don't count.
             let drained = SyncEngine.outboxIsFullyDrained(
-                pendingCount: try outboxDAO.count(state: .pending),
-                inflightCount: try outboxDAO.count(state: .inflight)
+                pendingCount: try outboxDAO.count(state: .pending, includeImportRows: importsAllowed),
+                inflightCount: try outboxDAO.count(state: .inflight, includeImportRows: importsAllowed)
             )
             if drained {
                 try SyncStateDAO(database).setLastSyncedAt()

@@ -455,11 +455,15 @@ struct OutboxDAO {
         }
     }
 
-    func count(state: OutboxState) throws -> Int {
+    /// Rows in `state`; `includeImportRows: false` leaves out import rows, for
+    /// callers that must ignore imports the network is holding.
+    func count(state: OutboxState, includeImportRows: Bool = true) throws -> Int {
         try database.dbWriter.read { db in
-            try OutboxRow
-                .filter(Column("state") == state.rawValue)
-                .fetchCount(db)
+            var request = OutboxRow.filter(Column("state") == state.rawValue)
+            if !includeImportRows {
+                request = request.filter(Column("is_import") == false)
+            }
+            return try request.fetchCount(db)
         }
     }
 

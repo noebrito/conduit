@@ -66,6 +66,11 @@ final class SettingsViewModel {
     var importChosenTypeIDs: Set<String> = []
     /// "Upload imports on Wi-Fi only" (`ImportUploadPolicy`). Off by default.
     private(set) var importWifiOnly = ImportUploadPolicy.load().wifiOnly
+    /// The live import is holding its uploads until the network allows them.
+    var importWaitingForNetwork = false
+    /// The resumable run whose choices were last restored onto the screen, so
+    /// returning from the type chooser doesn't overwrite edits made since.
+    private var restoredImportRunId: String?
     var isImporting = false
     var importProgressText: String = ""
     var importStagedCount: Int = 0
@@ -299,7 +304,9 @@ final class SettingsViewModel {
         // Only a resumable run's range may be restored: a finished run must never
         // silently revert a fresh picker choice (or make "Start Over" quote the
         // wrong range).
-        if run.status.isResumable, let range = ImportRange(rawValue: run.rangeId) {
+        if run.status.isResumable, run.runId != restoredImportRunId,
+           let range = ImportRange(rawValue: run.rangeId) {
+            restoredImportRunId = run.runId
             importRange = range
             importAllTypes = run.chosenTypeIDs == nil
             importChosenTypeIDs = run.chosenTypeIDs ?? []
@@ -819,6 +826,7 @@ final class SettingsViewModel {
         outcomeCopyRunId = nil
         defer {
             isImporting = false
+            importWaitingForNetwork = false
             importTask = nil
             // Refresh the persisted state, but keep the specific terminal copy
             // the body just set — statusText has no cancelled / queue-draining
@@ -843,6 +851,7 @@ final class SettingsViewModel {
             Task { @MainActor in
                 guard let self else { return }
                 self.importStagedCount = progress.stagedTotal
+                self.importWaitingForNetwork = progress.waitingForNetwork
                 guard !self.isCancellingImport else { return }
                 self.importProgressText = progress.waitingForNetwork
                     ? Self.waitingForNetworkText(wifiOnly: self.importWifiOnly)

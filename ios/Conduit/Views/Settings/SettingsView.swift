@@ -640,6 +640,7 @@ private struct ImportHistoryView: View {
         // The import finishing, failing or being cancelled flips this off and
         // gives the idle timer back.
         .onChange(of: viewModel.isImportActive) { _, _ in updateIdleTimer() }
+        .onChange(of: viewModel.importWaitingForNetwork) { _, _ in updateIdleTimer() }
         // Widening access happens in the iOS Settings app — the exact round trip
         // the history-limited status copy asks for — and returning from it does
         // not re-fire `.onAppear` on a screen that stayed mounted. Without this,
@@ -664,6 +665,7 @@ private struct ImportHistoryView: View {
     private func updateIdleTimer(phase: ScenePhase? = nil) {
         idleTimer.update(
             importRunning: viewModel.isImportActive,
+            waitingForNetwork: viewModel.importWaitingForNetwork,
             screenVisible: isVisible && (phase ?? scenePhase) == .active
         )
     }
