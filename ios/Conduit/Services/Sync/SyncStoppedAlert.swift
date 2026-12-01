@@ -83,21 +83,20 @@ enum SyncStoppedAlert {
         }
         let baseline = max(observation.lastSyncedAt ?? enabledAt, enabledAt)
         var actions: [Action] = []
-        var next: State
-        if let state, state.baseline == baseline {
-            next = state
-        } else {
-            // First look, or a sync succeeded since: a new incident. Whatever
-            // was pending or on screen belongs to the one that just ended.
-            if state != nil { actions += [.cancelPending, .removeDelivered] }
-            next = State(baseline: baseline, scheduledFor: nil, notified: false)
-        }
+        var next = state ?? State(baseline: baseline, scheduledFor: nil, notified: false)
 
         // A scheduled stall alert whose time has passed was delivered by the
         // system, whether or not the app was running.
         if let at = next.scheduledFor, at <= now {
             next.notified = true
             next.scheduledFor = nil
+        }
+        if next.baseline != baseline {
+            // A sync succeeded since: a new incident. A notification on screen
+            // belongs to the one that just ended; one still pending is kept
+            // and moved below only if it would now fire meaningfully early.
+            if next.notified { actions.append(.removeDelivered) }
+            next = State(baseline: baseline, scheduledFor: next.scheduledFor, notified: false)
         }
         if next.notified { return (next, actions) }
 
@@ -118,11 +117,24 @@ enum SyncStoppedAlert {
             actions.append(.deliverNow(kind))
             next.scheduledFor = nil
             next.notified = true
-        } else if next.scheduledFor != due {
+        } else if needsReschedule(scheduledFor: next.scheduledFor, due: due, period: settings.period) {
             actions.append(.schedule(kind, at: due))
             next.scheduledFor = due
         }
         return (next, actions)
+    }
+
+    /// How much earlier than due a pending stall alert may stay scheduled, so
+    /// the steady stream of deliveries during an import does not replace the
+    /// request on every one: a small fraction of the period, capped low.
+    static func rescheduleSlack(period: TimeInterval) -> TimeInterval {
+        min(period / 24, 30 * 60)
+    }
+
+    private static func needsReschedule(scheduledFor: Date?, due: Date, period: TimeInterval) -> Bool {
+        guard let scheduledFor else { return true }
+        let lead = due.timeIntervalSince(scheduledFor)
+        return lead < 0 || lead > rescheduleSlack(period: period)
     }
 
     static func content(for kind: Kind) -> UNMutableNotificationContent {

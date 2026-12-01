@@ -180,11 +180,11 @@ final class SyncStoppedAlertTests: XCTestCase {
         let actions = await alert.evaluate(synced(recovered))
 
         XCTAssertEqual(actions, [
-            .cancelPending,
             .removeDelivered,
             .schedule(.stalled(periodHours: 6), at: recovered.addingTimeInterval(6 * hour)),
         ])
         XCTAssertEqual(center.deliveredRemovals, 1, "the old notification is cleared from Notification Center")
+        XCTAssertEqual(center.pendingRemovals, 0, "nothing was pending; the new request needs no cancel")
 
         // The next stall is a new incident and notifies again.
         clock.now = recovered.addingTimeInterval(7 * hour)
@@ -204,6 +204,75 @@ final class SyncStoppedAlertTests: XCTestCase {
             XCTAssertEqual(actions.last, .schedule(.stalled(periodHours: 24), at: sync.addingTimeInterval(24 * hour)))
             XCTAssertFalse(actions.contains { if case .deliverNow = $0 { return true } else { return false } })
         }
+    }
+
+    func testASyncAfterAnUnrecordedFireStillClearsTheDeliveredAlert() async {
+        await enable(periodHours: 6)
+        await alert.evaluate(synced(t0))
+
+        // No evaluation saw the alert fire at 6h; the next one is a recovery.
+        let recovered = t0.addingTimeInterval(8 * hour)
+        clock.now = recovered
+        let actions = await alert.evaluate(synced(recovered))
+
+        XCTAssertEqual(actions, [
+            .removeDelivered,
+            .schedule(.stalled(periodHours: 6), at: recovered.addingTimeInterval(6 * hour)),
+        ])
+    }
+
+    // MARK: - Throttling during a stream of deliveries
+
+    func testFrequentDeliveriesLeaveThePendingAlertAloneUntilItWouldFireMeaningfullyEarly() async {
+        await enable(periodHours: 6)
+        await alert.evaluate(synced(t0))
+        XCTAssertEqual(center.added.count, 1)
+        let slack = SyncStoppedAlert.rescheduleSlack(period: 6 * hour)
+
+        // An import delivering every minute: each sync starts a new incident,
+        // but the pending alert is at most `slack` early, so it stays put.
+        var sync = t0
+        for _ in 0..<Int(slack / 60) {
+            sync = sync.addingTimeInterval(60)
+            clock.now = sync
+            let actions = await alert.evaluate(synced(sync))
+            XCTAssertEqual(actions, [], "\(sync.timeIntervalSince(t0))s")
+        }
+        XCTAssertEqual(center.added.count, 1)
+        XCTAssertEqual(center.pendingRemovals, 0)
+        XCTAssertEqual(center.deliveredRemovals, 0)
+
+        // One more and it would fire more than `slack` early: moved out once.
+        sync = sync.addingTimeInterval(60)
+        clock.now = sync
+        let moved = await alert.evaluate(synced(sync))
+        XCTAssertEqual(moved, [.schedule(.stalled(periodHours: 6), at: sync.addingTimeInterval(6 * hour))])
+        XCTAssertEqual(center.added.count, 2)
+        XCTAssertEqual(center.pendingRemovals, 0)
+        XCTAssertEqual(center.deliveredRemovals, 0)
+    }
+
+    func testAKeptAlertThatFiresIsStillOneNotificationForTheIncident() async {
+        await enable(periodHours: 6)
+        await alert.evaluate(synced(t0))
+        let lastSync = t0.addingTimeInterval(10 * 60)
+        clock.now = lastSync
+        let kept = await alert.evaluate(synced(lastSync))
+        XCTAssertEqual(kept, [])
+
+        // The kept request fires at t0 + 6h, ten minutes before lastSync + 6h.
+        for offset in [6 * hour, 6 * hour + 30 * 60, 30 * hour] {
+            clock.now = t0.addingTimeInterval(offset)
+            let actions = await alert.evaluate(synced(lastSync))
+            XCTAssertEqual(actions, [], "\(offset)s")
+        }
+        XCTAssertEqual(center.added.count, 1)
+    }
+
+    func testRescheduleSlackIsASmallCappedFractionOfThePeriod() {
+        XCTAssertEqual(SyncStoppedAlert.rescheduleSlack(period: 6 * hour), 15 * 60)
+        XCTAssertEqual(SyncStoppedAlert.rescheduleSlack(period: 12 * hour), 30 * 60)
+        XCTAssertEqual(SyncStoppedAlert.rescheduleSlack(period: 48 * hour), 30 * 60)
     }
 
     // MARK: - Receiver rejecting deliveries (401/403 pause)

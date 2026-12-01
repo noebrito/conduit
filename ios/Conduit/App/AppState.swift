@@ -59,9 +59,12 @@ final class AppState {
     /// The opt-in "sync has stopped" notification. See `SyncStoppedAlert`.
     @ObservationIgnored
     let syncStoppedAlert: SyncStoppedAlertCoordinator
-    /// The alert input last evaluated from the status observation, so the
-    /// ~10^4 deliveries of a large import do not each queue an evaluation
-    /// that would change nothing. Main queue only.
+    /// The alert input last evaluated from the status observation, so status
+    /// changes that leave it untouched queue no evaluation. Every delivery
+    /// stamps a new `lastSyncedAt` and so still queues one, but the plan only
+    /// touches the notification center when the pending alert would otherwise
+    /// fire meaningfully early (see `SyncStoppedAlert.rescheduleSlack`).
+    /// Main queue only.
     @ObservationIgnored
     private var lastSyncStoppedAlertInput: SyncStoppedAlert.Observation?
     /// Bumped when the user taps the sync-stopped notification; the tab view
