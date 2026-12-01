@@ -16,6 +16,8 @@ import UIKit
 /// |------------------|-------------------------------------------------|
 /// | 2xx              | Mark rows `sent`. Write `delivery_log` entry.   |
 /// | 408/429/5xx/err  | Mark rows `pending`. Apply exponential backoff. |
+/// | 401/403          | Mark rows `pending` and pause sending until the |
+/// |                  | token or URL changes (`commitRejected`).        |
 /// | 4xx (other)      | Mark rows `failed`.                             |
 ///
 /// ## Crash recovery
@@ -300,6 +302,75 @@ final class Uploader: NSObject {
         }
     }
 
+    /// What a completed upload's HTTP status means for its rows.
+    enum ResponseOutcome: Equatable {
+        /// 2xx: delete the rows, record the delivery.
+        case delivered
+        /// 408, 429, 5xx: back to pending with backoff.
+        case retry
+        /// 401, 403: the receiver rejected the token. Back to pending and
+        /// pause all sending until the token or URL changes.
+        case rejected
+        /// Any other status: this batch can never be delivered as sent.
+        case failed
+    }
+
+    static func outcome(forStatus status: Int) -> ResponseOutcome {
+        switch status {
+        case 200...299: return .delivered
+        case 408, 429, 500...599: return .retry
+        case _ where SyncStateDAO.isCredentialRejection(httpStatus: status): return .rejected
+        default: return .failed
+        }
+    }
+
+    private func markRejected(batchID: String, httpStatus: Int, error: String?) {
+        guard let db = database else { return }
+        do {
+            try db.dbWriter.write { grdb in
+                try Uploader.commitRejected(grdb, batchID: batchID, httpStatus: httpStatus, error: error)
+            }
+            // The pause is a state-class change the widget must show, and this
+            // delegate callback can run in a background relaunch with no screen
+            // and no other flush to carry it to the App Group container.
+            deliveryDidCommit()
+            logger.warning("Batch \(batchID, privacy: .public): receiver rejected the token (\(httpStatus)); sending paused")
+        } catch {
+            logger.error("markRejected error: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Apply a 401/403 inside an existing write transaction: the batch's rows go
+    /// back to `pending` (kept, never failed), the attempt is recorded in
+    /// `delivery_log` for Activity, and sending pauses
+    /// (`SyncStateDAO.setReceiverRejection`) so no further batch meets the same
+    /// answer. The attempt count and backoff are left alone: the pause, not
+    /// the backoff schedule, is what holds these rows, and they should go out
+    /// on the first flush after the user fixes the token or URL.
+    static func commitRejected(_ grdb: Database, batchID: String, httpStatus: Int, error: String?) throws {
+        let rows = try OutboxRow
+            .filter(Column("batch_id") == batchID)
+            .fetchAll(grdb)
+        let ids = rows.compactMap(\.id)
+        try OutboxRow
+            .filter(ids.contains(Column("id")))
+            .updateAll(
+                grdb,
+                Column("state").set(to: OutboxState.pending.rawValue),
+                Column("batch_id").set(to: nil as String?),
+                Column("inflight_at").set(to: nil as Date?),
+                Column("last_error").set(to: error)
+            )
+        try grdb.execute(
+            sql: """
+                INSERT INTO delivery_log (batch_id, sent_at, http_status, sample_count, error_message)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+            arguments: [batchID, Date(), httpStatus, rows.count, error]
+        )
+        try SyncStateDAO.setReceiverRejection(grdb, httpStatus: httpStatus)
+    }
+
     private func markFailed(batchID: String, httpStatus: Int, error: String?) {
         guard let db = database else { return }
         do {
@@ -396,8 +467,8 @@ extension Uploader: URLSessionTaskDelegate {
         let status = httpResponse.statusCode
         logger.info("Batch \(batchID, privacy: .public): HTTP \(status)")
 
-        switch status {
-        case 200...299:
+        switch Uploader.outcome(forStatus: status) {
+        case .delivered:
             // Parse the ingester's `{accepted, deduped}` body so a batch that
             // wrote 0 new docs (all duplicates) is recorded distinctly from one
             // that wrote every sample. A missing/unparseable body leaves them nil.
@@ -409,7 +480,7 @@ extension Uploader: URLSessionTaskDelegate {
             }
             markSent(batchID: batchID, httpStatus: status, accepted: accepted, deduped: deduped)
 
-        case 408, 429, 500...599:
+        case .retry:
             // Retryable. Parse Retry-After header on 429.
             var retryAfter: TimeInterval? = nil
             if status == 429, let raw = httpResponse.value(forHTTPHeaderField: "Retry-After") {
@@ -418,7 +489,11 @@ extension Uploader: URLSessionTaskDelegate {
             let msg = HTTPURLResponse.localizedString(forStatusCode: status)
             resetToRetry(batchID: batchID, error: "HTTP \(status): \(msg)", retryAfter: retryAfter, httpStatus: status)
 
-        default:
+        case .rejected:
+            let msg = HTTPURLResponse.localizedString(forStatusCode: status)
+            markRejected(batchID: batchID, httpStatus: status, error: "HTTP \(status): \(msg)")
+
+        case .failed:
             // Permanent 4xx failure.
             let msg = HTTPURLResponse.localizedString(forStatusCode: status)
             markFailed(batchID: batchID, httpStatus: status, error: "HTTP \(status): \(msg)")

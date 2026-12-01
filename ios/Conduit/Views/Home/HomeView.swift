@@ -89,6 +89,13 @@ private struct HomeContent: View {
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("Sync status: \(viewModel.syncStatusLabel)")
+
+                if let line = viewModel.receiverRejectedLine {
+                    Text(line)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("home.receiverRejected")
+                }
             } header: {
                 Text("Status")
             }
@@ -113,6 +120,16 @@ private struct HomeContent: View {
                     label: "Failed",
                     value: viewModel.failedCount
                 )
+                if viewModel.failedCount > 0 {
+                    Button(action: {
+                        Task { await viewModel.retryAllFailed() }
+                    }) {
+                        Label(viewModel.isRetryingFailed ? "Re-queueing…" : "Retry All Failed",
+                              systemImage: "arrow.counterclockwise")
+                    }
+                    .disabled(viewModel.isRetryingFailed)
+                    .accessibilityHint("Puts every failed reading back in the upload queue and starts a sync")
+                }
             } header: {
                 Text("Outbox")
             }
@@ -147,6 +164,9 @@ private struct HomeContent: View {
             if viewModel.isSyncing {
                 ProgressView()
                     .progressViewStyle(.circular)
+            } else if viewModel.receiverRejectedLine != nil {
+                Image(systemName: "lock.slash")
+                    .foregroundStyle(.red)
             } else if viewModel.statusIsError {
                 Image(systemName: "exclamationmark.wifi")
                     .foregroundStyle(.red)

@@ -57,6 +57,77 @@ struct SyncStateDAO {
         )
     }
 
+    // MARK: - Receiver rejection (HTTP 401/403)
+
+    /// The receiver answered 401 or 403: it no longer accepts this token (or
+    /// this URL now points somewhere that refuses it). Every later batch would
+    /// meet the same answer, so `SyncEngine.flush` sends nothing while this is
+    /// set and the readings stay queued until the user changes the token or
+    /// URL, or Test Connection passes.
+    struct ReceiverRejection: Equatable {
+        let httpStatus: Int
+        let since: Date
+    }
+
+    /// Whether a status means "the receiver rejected the credentials" rather
+    /// than "this batch can never be delivered".
+    static func isCredentialRejection(httpStatus: Int) -> Bool {
+        httpStatus == 401 || httpStatus == 403
+    }
+
+    /// Record a rejection inside an existing transaction. Keeps the earliest
+    /// `since` while a pause is already in effect, so batches that were
+    /// already in flight when the first rejection landed do not move it.
+    static func setReceiverRejection(_ db: Database, httpStatus: Int, at date: Date = Date()) throws {
+        try db.execute(
+            sql: """
+                INSERT INTO sync_state (id, rejected_at, rejected_status)
+                VALUES (?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    rejected_at = COALESCE(sync_state.rejected_at, excluded.rejected_at),
+                    rejected_status = excluded.rejected_status
+                """,
+            arguments: [singletonID, date, httpStatus]
+        )
+    }
+
+    /// Lift the pause inside an existing transaction. Returns whether one was
+    /// in effect.
+    @discardableResult
+    static func clearReceiverRejection(_ db: Database) throws -> Bool {
+        try db.execute(
+            sql: """
+                UPDATE sync_state SET rejected_at = NULL, rejected_status = NULL
+                WHERE id = ? AND rejected_at IS NOT NULL
+                """,
+            arguments: [singletonID]
+        )
+        return db.changesCount > 0
+    }
+
+    /// The pause in effect, or `nil` when sending is allowed.
+    static func receiverRejection(_ db: Database) throws -> ReceiverRejection? {
+        guard let row = try Row.fetchOne(
+            db,
+            sql: "SELECT rejected_at, rejected_status FROM sync_state WHERE id = ?",
+            arguments: [singletonID]
+        ), let since: Date = row["rejected_at"], let status: Int = row["rejected_status"] else {
+            return nil
+        }
+        return ReceiverRejection(httpStatus: status, since: since)
+    }
+
+    /// Lift the pause in its own write transaction. Returns whether one was in
+    /// effect.
+    @discardableResult
+    func clearReceiverRejection() throws -> Bool {
+        try database.dbWriter.write { try SyncStateDAO.clearReceiverRejection($0) }
+    }
+
+    func receiverRejection() throws -> ReceiverRejection? {
+        try database.dbWriter.read { try SyncStateDAO.receiverRejection($0) }
+    }
+
     /// Stamp in its own write transaction.
     func setLastSyncedAt(_ date: Date = Date()) throws {
         try database.dbWriter.write { try SyncStateDAO.setLastSyncedAt($0, date) }

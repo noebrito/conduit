@@ -16,6 +16,10 @@ final class ActivityLogViewModel {
 
     private(set) var entries: [DeliveryLogEntry] = []
     private(set) var filter: Filter = .all
+    private(set) var isRetryingAllFailed = false
+    /// Failed readings across the whole outbox, not only the batches listed
+    /// here — "Retry All Failed" reaches all of them.
+    var failedReadingCount: Int { appState.status.failed }
     private var observation: AnyDatabaseCancellable?
 
     private let appState: AppState
@@ -67,6 +71,16 @@ final class ActivityLogViewModel {
         } catch {
             logger.error("Retry batch error: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    /// "Retry All Failed": every failed reading, including those in batches
+    /// older than the entries listed here, goes back to the normal batch flow.
+    @MainActor
+    func retryAllFailed() async {
+        appState.reviewPrompt.suppressSession()
+        isRetryingAllFailed = true
+        defer { isRetryingAllFailed = false }
+        await appState.syncEngine.retryAllFailed()
     }
 
     func outboxRowsByType(batchId: String) -> [String: Int] {

@@ -21,6 +21,13 @@ final class SettingsViewModel {
     var tokenInput: String = ""
     var testResult: WebhookTester.Result? = nil
     var isTesting = false
+    /// Set after a save that changed the token or URL while readings sit in
+    /// the failed state: how many, so Settings can offer to send them again.
+    /// `nil` when there is nothing to offer.
+    var resendFailedOffer: Int? = nil
+    /// The work a token/URL change or passing Test Connection kicks off to
+    /// resume delivery. Exposed so tests can await it.
+    private(set) var resumeTask: Task<Void, Never>?
 
     // Sync section
     var minIntervalSeconds: Int = 900
@@ -281,7 +288,12 @@ final class SettingsViewModel {
     func save() throws {
         appState.reviewPrompt.suppressSession()
         let webhookDAO = WebhookConfigDAO(appState.database)
-        if var existing = try webhookDAO.first() {
+        let existingConfig = try webhookDAO.first()
+        // A new token or a different URL is what a 401/403 pause waits for,
+        // and what makes resending earlier failures worth offering.
+        let receiverChanged = !tokenInput.isEmpty
+            || (existingConfig.map { $0.url != webhookURL } ?? !webhookURL.isEmpty)
+        if var existing = existingConfig {
             existing.url = webhookURL
             existing.minIntervalSeconds = minIntervalSeconds
             existing.batchMaxSize = batchMaxSize
@@ -318,6 +330,10 @@ final class SettingsViewModel {
             )
             let dao = WebhookConfigDAO(appState.database)
             try dao.save(&config)
+        }
+
+        if receiverChanged {
+            try receiverDidChange()
         }
 
         let typeDAO = DataTypeConfigDAO(appState.database)
@@ -409,6 +425,60 @@ final class SettingsViewModel {
         }
     }
 
+    /// The token or URL was just saved: lift any 401/403 pause and flush what
+    /// it held back, and offer to resend readings that failed earlier.
+    @MainActor
+    private func receiverDidChange() throws {
+        let wasPaused = try SyncStateDAO(appState.database).clearReceiverRejection()
+        let failed = try OutboxDAO(appState.database).count(state: .failed)
+        resendFailedOffer = failed > 0 ? failed : nil
+        if wasPaused {
+            let engine = appState.syncEngine
+            resumeTask = Task { await engine.flushNow() }
+        }
+    }
+
+    /// "Resend" on the offer: every failed reading goes back to the normal
+    /// batch flow and a flush starts.
+    @MainActor
+    func resendFailed() {
+        resendFailedOffer = nil
+        appState.reviewPrompt.suppressSession()
+        let engine = appState.syncEngine
+        resumeTask = Task { await engine.retryAllFailed() }
+    }
+
+    @MainActor
+    func declineResendFailed() {
+        resendFailedOffer = nil
+    }
+
+    /// Whether a passing Test Connection proves the *saved* receiver accepts
+    /// the *stored* token — only then may it lift a 401/403 pause. A test of
+    /// an unsaved URL or a typed-but-unsaved token says nothing about what
+    /// the next batch will be sent with; saving it resumes delivery instead.
+    static func connectionTestCoversSavedReceiver(testedURL: String, savedURL: String?, usedStoredToken: Bool) -> Bool {
+        usedStoredToken && savedURL == testedURL
+    }
+
+    /// Record a Test Connection result; a pass against the saved receiver and
+    /// stored token resumes a 401/403 pause.
+    @MainActor
+    func applyConnectionTestResult(_ result: WebhookTester.Result, testedURL: String, usedStoredToken: Bool) {
+        testResult = result
+        guard result.isSuccess else { return }
+        do {
+            let savedURL = try WebhookConfigDAO(appState.database).first()?.url
+            guard Self.connectionTestCoversSavedReceiver(
+                testedURL: testedURL, savedURL: savedURL, usedStoredToken: usedStoredToken
+            ) else { return }
+            let engine = appState.syncEngine
+            resumeTask = Task { await engine.resumeAfterReceiverChange() }
+        } catch {
+            logger.error("Resume after Test Connection failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     @MainActor
     func testConnection() async {
         appState.reviewPrompt.beginSensitiveActivity()
@@ -422,10 +492,13 @@ final class SettingsViewModel {
             testResult = WebhookTester.Result(statusCode: 0, latencyMs: 0, error: "No token configured")
             return
         }
+        let testedURL = webhookURL
+        let usedStoredToken = tokenInput.isEmpty
         isTesting = true
         testResult = nil
-        testResult = await WebhookTester.test(url: webhookURL, token: token)
+        let result = await WebhookTester.test(url: testedURL, token: token)
         isTesting = false
+        applyConnectionTestResult(result, testedURL: testedURL, usedStoredToken: usedStoredToken)
     }
 
     @MainActor

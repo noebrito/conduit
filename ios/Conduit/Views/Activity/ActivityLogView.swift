@@ -47,6 +47,28 @@ private struct ActivityLogContent: View {
 
             Divider()
 
+            if viewModel.failedReadingCount > 0 {
+                Button(action: {
+                    Task { await viewModel.retryAllFailed() }
+                }) {
+                    HStack {
+                        Image(systemName: "arrow.counterclockwise")
+                        Text(viewModel.isRetryingAllFailed
+                             ? "Re-queueing…"
+                             : "Retry All Failed (\(viewModel.failedReadingCount.formatted()))")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(viewModel.isRetryingAllFailed)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .accessibilityLabel("Retry all \(viewModel.failedReadingCount) failed readings")
+                .accessibilityHint("Puts every failed reading back in the upload queue, including batches older than this list, and starts a sync")
+
+                Divider()
+            }
+
             if viewModel.filteredEntries.isEmpty {
                 ContentUnavailableView(
                     "No Activity",

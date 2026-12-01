@@ -405,7 +405,8 @@ final class AppState {
             failedCount: home.failed,
             stagedTodayCount: home.today,
             stagedTodayDay: home.todayStart,
-            importStatusHeadline: importHeadline
+            importStatusHeadline: importHeadline,
+            receiverRejectedStatus: home.receiverRejection?.httpStatus
         )
     }
 
