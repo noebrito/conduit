@@ -2,8 +2,8 @@ import SwiftUI
 
 /// Detail view for a single delivery log batch.
 ///
-/// Shows per-type sample counts, batch ID, HTTP status, error message,
-/// and a Retry button for failed batches.
+/// Shows per-type sample counts, batch ID, HTTP status, error message, the
+/// receiver's reply to a failed upload, and a Retry button for failed batches.
 struct ActivityBatchDetailView: View {
     @Environment(AppState.self) private var appState
     let entry: DeliveryLogEntry
@@ -12,9 +12,18 @@ struct ActivityBatchDetailView: View {
     @State private var isRetrying = false
     @State private var retryDone = false
 
-    private var perTypeCounts: [(String, Int)] {
-        let counts = viewModel.outboxRowsByType(batchId: entry.batchId)
-        return counts.sorted(by: { $0.key < $1.key })
+    private var typeBreakdown: ActivityLogViewModel.TypeBreakdown {
+        viewModel.typeBreakdown(for: entry)
+    }
+
+    private static func displayName(_ typeId: String) -> String {
+        HealthTypeRegistry.shared.type(forIdentifier: typeId)?.displayName ?? typeId
+    }
+
+    private static func byDisplayName(
+        _ counts: [ActivityLogViewModel.TypeCount]
+    ) -> [ActivityLogViewModel.TypeCount] {
+        counts.sorted { displayName($0.typeId).localizedStandardCompare(displayName($1.typeId)) == .orderedAscending }
     }
 
     var body: some View {
@@ -95,11 +104,25 @@ struct ActivityBatchDetailView: View {
                 }
             }
 
+            // What the receiver said about a failed batch.
+            if let reply = entry.receiverReply {
+                Section {
+                    ReceiverReplyText(reply: reply)
+                        .padding(.vertical, 2)
+                } header: {
+                    Text("Receiver Reply")
+                } footer: {
+                    Text("From your server, kept on this iPhone. Shows up to \(ReceiverReply.maxCharacters) characters.")
+                }
+            }
+
             // Per-type breakdown
-            if !perTypeCounts.isEmpty {
+            switch typeBreakdown {
+            case .counts(let counts):
                 Section("Samples by Type") {
-                    ForEach(perTypeCounts, id: \.0) { (typeId, count) in
-                        let displayName = HealthTypeRegistry.shared.type(forIdentifier: typeId)?.displayName ?? typeId
+                    ForEach(Self.byDisplayName(counts), id: \.typeId) { item in
+                        let count = item.count
+                        let displayName = Self.displayName(item.typeId)
                         HStack {
                             Text(displayName)
                                 .font(.subheadline)
@@ -112,6 +135,14 @@ struct ActivityBatchDetailView: View {
                         .accessibilityLabel("\(displayName): \(count) samples")
                     }
                 }
+            case .notRecorded:
+                Section("Samples by Type") {
+                    Text("Not recorded for this batch. Batches sent from now on list their samples by type.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            case .hidden:
+                EmptyView()
             }
 
             // Retry action (failed batches only)

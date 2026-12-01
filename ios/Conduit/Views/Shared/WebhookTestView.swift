@@ -43,7 +43,32 @@ struct WebhookTestView: View {
                         ? "Connection successful. \(result.summary)"
                         : "Connection failed. \(result.summary)"
                 )
+
+                if let reply = result.receiverReply {
+                    ReceiverReplyText(reply: reply)
+                }
             }
         }
+    }
+}
+
+/// The receiver's own reply to a failed request, shown as plain text (never
+/// rendered as markup). Used by Test Connection and the batch detail.
+struct ReceiverReplyText: View {
+    let reply: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Server replied")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(verbatim: reply)
+                .font(.caption.monospaced())
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Server replied: \(reply)")
     }
 }

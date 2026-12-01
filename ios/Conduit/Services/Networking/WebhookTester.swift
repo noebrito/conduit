@@ -10,6 +10,9 @@ struct WebhookTester {
         let statusCode: Int
         let latencyMs: Int
         let error: String?
+        /// The start of the receiver's reply to a non-2xx test (see
+        /// `ReceiverReply`), shown under the result. Never logged.
+        var receiverReply: String? = nil
 
         var isSuccess: Bool {
             error == nil && (200...299).contains(statusCode)
@@ -48,7 +51,7 @@ struct WebhookTester {
 
         let start = Date()
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await URLSession.shared.data(for: request)
             let latency = Int(Date().timeIntervalSince(start) * 1000)
             guard let http = response as? HTTPURLResponse else {
                 return Result(statusCode: 0, latencyMs: latency, error: "No HTTP response received")
@@ -56,7 +59,12 @@ struct WebhookTester {
             if (200...299).contains(http.statusCode) {
                 return Result(statusCode: http.statusCode, latencyMs: latency, error: nil)
             }
-            return Result(statusCode: http.statusCode, latencyMs: latency, error: "Server returned \(http.statusCode)")
+            return Result(
+                statusCode: http.statusCode,
+                latencyMs: latency,
+                error: "Server returned \(http.statusCode)",
+                receiverReply: ReceiverReply.excerpt(from: data)
+            )
         } catch {
             let latency = Int(Date().timeIntervalSince(start) * 1000)
             return Result(statusCode: 0, latencyMs: latency, error: error.localizedDescription)

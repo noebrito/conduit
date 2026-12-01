@@ -85,10 +85,38 @@ final class ActivityLogViewModel {
 
     func outboxRowsByType(batchId: String) -> [String: Int] {
         let rows = (try? DeliveryLogDAO(appState.database).outboxRows(batchId: batchId)) ?? []
-        var counts: [String: Int] = [:]
-        for row in rows {
-            counts[row.hkTypeId, default: 0] += 1
+        return Uploader.typeCounts(of: rows)
+    }
+
+    /// What the batch detail's "Samples by Type" section shows.
+    enum TypeBreakdown: Equatable {
+        /// Per-type counts, sorted by type identifier.
+        case counts([TypeCount])
+        /// The entry predates per-type recording and its rows are gone.
+        case notRecorded
+        /// Nothing to show (an empty batch).
+        case hidden
+    }
+
+    struct TypeCount: Equatable {
+        let typeId: String
+        let count: Int
+    }
+
+    func typeBreakdown(for entry: DeliveryLogEntry) -> TypeBreakdown {
+        let live = entry.typeCounts == nil ? outboxRowsByType(batchId: entry.batchId) : [:]
+        return Self.typeBreakdown(recorded: entry.typeCounts, liveRows: live, sampleCount: entry.sampleCount)
+    }
+
+    /// Counts recorded on the entry win. An entry from before they were
+    /// recorded falls back to the batch's outbox rows, which still exist only
+    /// for a permanently failed batch; a delivered one says "not recorded"
+    /// rather than showing an empty list.
+    static func typeBreakdown(recorded: [String: Int]?, liveRows: [String: Int], sampleCount: Int) -> TypeBreakdown {
+        let counts = recorded ?? liveRows
+        if !counts.isEmpty {
+            return .counts(counts.sorted { $0.key < $1.key }.map { TypeCount(typeId: $0.key, count: $0.value) })
         }
-        return counts
+        return recorded == nil && sampleCount > 0 ? .notRecorded : .hidden
     }
 }

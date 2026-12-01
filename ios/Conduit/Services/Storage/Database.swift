@@ -336,6 +336,21 @@ final class AppDatabase {
             }
         }
 
+        // v15 — what a batch carried and what the receiver said. A delivered
+        // batch's outbox rows are deleted in the same transaction that logs it
+        // (`Uploader.commitSent`), so the per-type breakdown has to be stored
+        // on the log entry itself: `type_counts` is a JSON object of HealthKit
+        // type identifier → sample count. `receiver_reply` keeps the start of
+        // a non-2xx response body (`ReceiverReply.maxCharacters`), as plain
+        // text, so the batch detail can show the server's own explanation.
+        // Additive and nullable: an existing entry reads as "not recorded".
+        migrator.registerMigration("v15-delivery-detail") { db in
+            try db.alter(table: "delivery_log") { t in
+                t.add(column: "type_counts", .text)
+                t.add(column: "receiver_reply", .text)
+            }
+        }
+
         return migrator
     }
 }

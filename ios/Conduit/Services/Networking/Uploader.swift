@@ -14,7 +14,7 @@ import UIKit
 /// ## Response → outbox state transitions (ARCHITECTURE.md §3.3)
 /// | HTTP status      | Action                                          |
 /// |------------------|-------------------------------------------------|
-/// | 2xx              | Mark rows `sent`. Write `delivery_log` entry.   |
+/// | 2xx              | Delete rows. Write `delivery_log` entry.        |
 /// | 408/429/5xx/err  | Mark rows `pending`. Apply exponential backoff. |
 /// | 401/403          | Mark rows `pending` and pause sending until the |
 /// |                  | token or URL changes (`commitRejected`).        |
@@ -74,8 +74,9 @@ final class Uploader: NSObject {
     }
 
     /// Accumulates each task's response body (the ingester's `{accepted, deduped}`
-    /// JSON) keyed by `URLSessionTask.taskIdentifier`, so `didCompleteWithError`
-    /// can parse the write outcome. Only touched from the session's serial
+    /// JSON, or a receiver's explanation of a non-2xx answer) keyed by
+    /// `URLSessionTask.taskIdentifier`, so `didCompleteWithError` can parse the
+    /// write outcome or keep the reply excerpt (`ReceiverReply`). Only touched from the session's serial
     /// delegate queue (`delegateQueue: nil` → a private serial queue), so no
     /// extra locking is required.
     private var responseBodies: [Int: Data] = [:]
@@ -242,13 +243,11 @@ final class Uploader: NSObject {
             .deleteAll(grdb)
 
         // Write delivery log entry (the durable "sent" audit record), carrying
-        // the ingester's write outcome (accepted/deduped) when known.
-        try grdb.execute(
-            sql: """
-                INSERT INTO delivery_log (batch_id, sent_at, http_status, sample_count, accepted, deduped)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-            arguments: [batchID, Date(), httpStatus, rows.count, accepted, deduped]
+        // the ingester's write outcome (accepted/deduped) when known and the
+        // per-type breakdown of the rows just deleted.
+        try recordDelivery(
+            grdb, batchID: batchID, httpStatus: httpStatus, rows: rows,
+            accepted: accepted, deduped: deduped
         )
         // Cap delivery_log at ~500 rows.
         try grdb.execute(
@@ -266,45 +265,95 @@ final class Uploader: NSObject {
         try SyncStateDAO.setLastSyncedAt(grdb)
     }
 
-    private func resetToRetry(batchID: String, error: String?, retryAfter: TimeInterval?, httpStatus: Int?) {
+    /// Samples per HealthKit type identifier in `rows`.
+    static func typeCounts(of rows: [OutboxRow]) -> [String: Int] {
+        rows.reduce(into: [:]) { counts, row in counts[row.hkTypeId, default: 0] += 1 }
+    }
+
+    /// Insert one `delivery_log` entry for `rows`, recording their per-type
+    /// counts (the rows themselves may be deleted or re-batched right after)
+    /// and, for a non-2xx answer, the receiver's reply excerpt.
+    static func recordDelivery(
+        _ grdb: Database,
+        batchID: String,
+        httpStatus: Int,
+        rows: [OutboxRow],
+        error: String? = nil,
+        accepted: Int? = nil,
+        deduped: Int? = nil,
+        receiverReply: String? = nil
+    ) throws {
+        var entry = DeliveryLogEntry(
+            id: nil,
+            batchId: batchID,
+            sentAt: Date(),
+            httpStatus: httpStatus,
+            sampleCount: rows.count,
+            errorMessage: error,
+            accepted: accepted,
+            deduped: deduped,
+            typeCounts: typeCounts(of: rows),
+            receiverReply: receiverReply
+        )
+        try entry.insert(grdb)
+    }
+
+    private func resetToRetry(
+        batchID: String, error: String?, retryAfter: TimeInterval?, httpStatus: Int?, receiverReply: String? = nil
+    ) {
         guard let db = database else { return }
         do {
             try db.dbWriter.write { grdb in
-                let rows = try OutboxRow
-                    .filter(Column("batch_id") == batchID)
-                    .fetchAll(grdb)
-                for row in rows {
-                    let attempt = row.attemptCount + 1
-                    let nextAttempt = BackoffPolicy.nextAttemptDate(
-                        attemptCount: attempt,
-                        retryAfter: retryAfter
-                    )
-                    try grdb.execute(
-                        sql: """
-                            UPDATE outbox
-                            SET state = 'pending',
-                                batch_id = NULL,
-                                attempt_count = ?,
-                                next_attempt_at = ?,
-                                last_error = ?
-                            WHERE id = ?
-                            """,
-                        arguments: [attempt, nextAttempt, error, row.id]
-                    )
-                }
-                if let status = httpStatus {
-                    try grdb.execute(
-                        sql: """
-                            INSERT INTO delivery_log (batch_id, sent_at, http_status, sample_count, error_message)
-                            VALUES (?, ?, ?, ?, ?)
-                            """,
-                        arguments: [batchID, Date(), status, rows.count, error]
-                    )
-                }
+                try Uploader.commitRetry(
+                    grdb, batchID: batchID, error: error, retryAfter: retryAfter,
+                    httpStatus: httpStatus, receiverReply: receiverReply
+                )
             }
             logger.info("Batch \(batchID, privacy: .public): scheduled retry (retryAfter=\(retryAfter.map { "\($0)" } ?? "nil", privacy: .public))")
         } catch {
             logger.error("resetToRetry error: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Apply a retryable outcome (408/429/5xx, or a transport error with no
+    /// HTTP status) inside an existing write transaction: rows go back to
+    /// `pending` with backoff. An HTTP answer is also recorded in
+    /// `delivery_log`, with the receiver's reply excerpt when it sent one.
+    static func commitRetry(
+        _ grdb: Database,
+        batchID: String,
+        error: String?,
+        retryAfter: TimeInterval?,
+        httpStatus: Int?,
+        receiverReply: String? = nil
+    ) throws {
+        let rows = try OutboxRow
+            .filter(Column("batch_id") == batchID)
+            .fetchAll(grdb)
+        for row in rows {
+            let attempt = row.attemptCount + 1
+            let nextAttempt = BackoffPolicy.nextAttemptDate(
+                attemptCount: attempt,
+                retryAfter: retryAfter
+            )
+            try grdb.execute(
+                sql: """
+                    UPDATE outbox
+                    SET state = 'pending',
+                        batch_id = NULL,
+                        attempt_count = ?,
+                        next_attempt_at = ?,
+                        last_error = ?
+                    WHERE id = ?
+                    """,
+                arguments: [attempt, nextAttempt, error, row.id]
+            )
+        }
+        if let status = httpStatus {
+            try recordDelivery(
+                grdb, batchID: batchID, httpStatus: status, rows: rows,
+                error: error, receiverReply: receiverReply
+            )
         }
     }
 
@@ -330,7 +379,9 @@ final class Uploader: NSObject {
         }
     }
 
-    private func markRejected(batchID: String, httpStatus: Int, error: String?, sentRequest: URLRequest?) {
+    private func markRejected(
+        batchID: String, httpStatus: Int, error: String?, receiverReply: String?, sentRequest: URLRequest?
+    ) {
         guard let db = database else { return }
         let storedToken = keychainStore.webhookBearerToken
         do {
@@ -345,7 +396,8 @@ final class Uploader: NSObject {
                     storedToken: storedToken
                 )
                 try Uploader.commitRejected(
-                    grdb, batchID: batchID, httpStatus: httpStatus, error: error, pausesSending: pausesSending
+                    grdb, batchID: batchID, httpStatus: httpStatus, error: error,
+                    receiverReply: receiverReply, pausesSending: pausesSending
                 )
                 return pausesSending
             }
@@ -388,7 +440,12 @@ final class Uploader: NSObject {
     /// backoff schedule, is what holds these rows, and they should go out on
     /// the first flush after the user fixes the token or URL.
     static func commitRejected(
-        _ grdb: Database, batchID: String, httpStatus: Int, error: String?, pausesSending: Bool
+        _ grdb: Database,
+        batchID: String,
+        httpStatus: Int,
+        error: String?,
+        receiverReply: String? = nil,
+        pausesSending: Bool
     ) throws {
         let rows = try OutboxRow
             .filter(Column("batch_id") == batchID)
@@ -403,45 +460,52 @@ final class Uploader: NSObject {
                 Column("inflight_at").set(to: nil as Date?),
                 Column("last_error").set(to: error)
             )
-        try grdb.execute(
-            sql: """
-                INSERT INTO delivery_log (batch_id, sent_at, http_status, sample_count, error_message)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-            arguments: [batchID, Date(), httpStatus, rows.count, error]
+        try recordDelivery(
+            grdb, batchID: batchID, httpStatus: httpStatus, rows: rows,
+            error: error, receiverReply: receiverReply
         )
         if pausesSending {
             try SyncStateDAO.setReceiverRejection(grdb, httpStatus: httpStatus)
         }
     }
 
-    private func markFailed(batchID: String, httpStatus: Int, error: String?) {
+    private func markFailed(batchID: String, httpStatus: Int, error: String?, receiverReply: String?) {
         guard let db = database else { return }
         do {
             try db.dbWriter.write { grdb in
-                let rows = try OutboxRow
-                    .filter(Column("batch_id") == batchID)
-                    .fetchAll(grdb)
-                let ids = rows.compactMap(\.id)
-                try OutboxRow
-                    .filter(ids.contains(Column("id")))
-                    .updateAll(
-                        grdb,
-                        Column("state").set(to: OutboxState.failed.rawValue),
-                        Column("last_error").set(to: error)
-                    )
-                try grdb.execute(
-                    sql: """
-                        INSERT INTO delivery_log (batch_id, sent_at, http_status, sample_count, error_message)
-                        VALUES (?, ?, ?, ?, ?)
-                        """,
-                    arguments: [batchID, Date(), httpStatus, rows.count, error]
+                try Uploader.commitFailed(
+                    grdb, batchID: batchID, httpStatus: httpStatus, error: error, receiverReply: receiverReply
                 )
             }
             logger.warning("Batch \(batchID, privacy: .public): permanently failed with \(httpStatus)")
         } catch {
             logger.error("markFailed error: \(error.localizedDescription, privacy: .public)")
         }
+    }
+}
+
+extension Uploader {
+    /// Apply a permanent 4xx inside an existing write transaction: the rows are
+    /// marked `failed` (kept for a manual retry) and the attempt is recorded
+    /// in `delivery_log` with the receiver's reply excerpt.
+    static func commitFailed(
+        _ grdb: Database, batchID: String, httpStatus: Int, error: String?, receiverReply: String? = nil
+    ) throws {
+        let rows = try OutboxRow
+            .filter(Column("batch_id") == batchID)
+            .fetchAll(grdb)
+        let ids = rows.compactMap(\.id)
+        try OutboxRow
+            .filter(ids.contains(Column("id")))
+            .updateAll(
+                grdb,
+                Column("state").set(to: OutboxState.failed.rawValue),
+                Column("last_error").set(to: error)
+            )
+        try recordDelivery(
+            grdb, batchID: batchID, httpStatus: httpStatus, rows: rows,
+            error: error, receiverReply: receiverReply
+        )
     }
 }
 
@@ -510,6 +574,9 @@ extension Uploader: URLSessionTaskDelegate {
 
         let status = httpResponse.statusCode
         logger.info("Batch \(batchID, privacy: .public): HTTP \(status)")
+        // The receiver's own explanation of a non-2xx answer. Stored for the
+        // batch detail only; never passed to the logger.
+        let receiverReply = (200...299).contains(status) ? nil : ReceiverReply.excerpt(from: bodyData)
 
         switch Uploader.outcome(forStatus: status) {
         case .delivered:
@@ -531,16 +598,22 @@ extension Uploader: URLSessionTaskDelegate {
                 retryAfter = TimeInterval(raw)
             }
             let msg = HTTPURLResponse.localizedString(forStatusCode: status)
-            resetToRetry(batchID: batchID, error: "HTTP \(status): \(msg)", retryAfter: retryAfter, httpStatus: status)
+            resetToRetry(
+                batchID: batchID, error: "HTTP \(status): \(msg)", retryAfter: retryAfter,
+                httpStatus: status, receiverReply: receiverReply
+            )
 
         case .rejected:
             let msg = HTTPURLResponse.localizedString(forStatusCode: status)
-            markRejected(batchID: batchID, httpStatus: status, error: "HTTP \(status): \(msg)", sentRequest: task.originalRequest)
+            markRejected(
+                batchID: batchID, httpStatus: status, error: "HTTP \(status): \(msg)",
+                receiverReply: receiverReply, sentRequest: task.originalRequest
+            )
 
         case .failed:
             // Permanent 4xx failure.
             let msg = HTTPURLResponse.localizedString(forStatusCode: status)
-            markFailed(batchID: batchID, httpStatus: status, error: "HTTP \(status): \(msg)")
+            markFailed(batchID: batchID, httpStatus: status, error: "HTTP \(status): \(msg)", receiverReply: receiverReply)
         }
     }
 }
