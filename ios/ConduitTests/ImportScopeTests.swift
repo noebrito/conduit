@@ -1,6 +1,7 @@
 import XCTest
 import GRDB
 import HealthKit
+import SwiftUI
 @testable import Conduit
 
 /// Import History's scope controls: the chosen data types and end date reach
@@ -536,6 +537,316 @@ final class ImportScopeTests: XCTestCase {
             XCTAssertTrue(run.contains("range_end"))
             XCTAssertTrue(run.contains("type_ids"))
             XCTAssertTrue(try db.columns(in: "outbox").map(\.name).contains("is_import"))
+        }
+    }
+}
+
+// MARK: - Reviewer evidence (opt-in: set CONDUIT_EVIDENCE_DIR)
+
+/// Renders the real Settings → Import History screen in the simulator: the new
+/// Data types / end date / Wi-Fi-only controls driven by taps, and an import
+/// running on screen that keeps the iPhone awake, gives the idle timer back
+/// while it waits for Wi-Fi, and finishes once Wi-Fi returns. Skips unless
+/// `CONDUIT_EVIDENCE_DIR` is set.
+extension ImportScopeTests {
+
+    /// Holds an import page read open until the test lets it go.
+    private final class Gate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var open = false
+        func release() { lock.lock(); open = true; lock.unlock() }
+        var isOpen: Bool { lock.lock(); defer { lock.unlock() }; return open }
+    }
+
+    @MainActor
+    func testEvidenceImportHistoryChoosesTypesAndWifiOnly() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["CONDUIT_EVIDENCE_DIR"] != nil)
+        let savedWifiOnly = ImportUploadPolicy.load().wifiOnly
+        ImportUploadPolicy.save(wifiOnly: false)
+        defer { ImportUploadPolicy.save(wifiOnly: savedWifiOnly) }
+
+        let restoreAccessibility = enableAutomationAccessibility()
+        defer { restoreAccessibility() }
+        let (database, _) = try makeDatabase()
+        let (window, host) = try presentImportHistory(AppState(database: database))
+        defer { window.isHidden = true }
+        XCTAssertNotNil(findLabel("All enabled", in: host.view))
+        XCTAssertNotNil(findLabel("End date", in: host.view))
+        XCTAssertNotNil(findLabel("Upload on Wi-Fi only", in: host.view))
+        try writeArtifact(capture(window), named: "import-scope-1-defaults.png")
+
+        // Data types → Choose.
+        let typesControl = try XCTUnwrap(views(UISegmentedControl.self, in: host.view)
+            .first { $0.titleForSegment(at: 0) == "All enabled" })
+        typesControl.selectedSegmentIndex = 1
+        typesControl.sendActions(for: .valueChanged)
+        settle(1.0)
+        XCTAssertNotNil(findLabel("0 of 2", in: host.view), "Nothing is chosen yet")
+        try writeArtifact(capture(window), named: "import-scope-2-choose-none-yet.png")
+
+        // Open the chooser and tick Heart Rate Variability.
+        let list = try mainCollection(host.view)
+        let typesCell = try XCTUnwrap(list.visibleCells.first { !views(UISegmentedControl.self, in: $0).isEmpty })
+        let typesPath = try XCTUnwrap(list.indexPath(for: typesCell))
+        let chosenRow = IndexPath(item: typesPath.item + 1, section: typesPath.section)
+        list.delegate?.collectionView?(list, didSelectItemAt: chosenRow)
+        settle(2.0)
+        // The chooser lists the enabled types grouped by category, as the view does.
+        let enabled: Set<String> = [steps.identifier, hrv.identifier]
+        let groups = HealthCategory.allCases
+            .map { HealthTypeRegistry.shared.types(in: $0).filter { enabled.contains($0.identifier) } }
+            .filter { !$0.isEmpty }
+        let hrvSection = try XCTUnwrap(groups.firstIndex { $0.contains { $0.identifier == hrv.identifier } })
+        let hrvItem = try XCTUnwrap(groups[hrvSection].firstIndex { $0.identifier == hrv.identifier })
+        let chooser = try mainCollection(host.view)
+        XCTAssertTrue(texts(in: chooser).contains { $0.contains(hrv.displayName) }, "The chooser lists the enabled types")
+        let hrvPath = IndexPath(item: hrvItem, section: hrvSection)
+        // A SwiftUI Button row: activate it the way VoiceOver's double-tap does.
+        if !activate(hrv.displayName, in: chooser), let delegate = chooser.delegate {
+            delegate.collectionView?(chooser, didHighlightItemAt: hrvPath)
+            delegate.collectionView?(chooser, didUnhighlightItemAt: hrvPath)
+            chooser.selectItem(at: hrvPath, animated: false, scrollPosition: [])
+            delegate.collectionView?(chooser, didSelectItemAt: hrvPath)
+        }
+        settle(1.0)
+        try writeArtifact(capture(window), named: "import-scope-3-chooser-hrv-ticked.png")
+
+        // Back to Import History: the choice sticks.
+        let nav = try XCTUnwrap(firstNavigationController(host))
+        nav.popViewController(animated: false)
+        settle(2.0)
+        XCTAssertNotNil(findLabel("1 of 2", in: host.view), "The chooser's pick survives going back")
+
+        // Wi-Fi only on.
+        let wifiSwitch = try XCTUnwrap(views(UISwitch.self, in: host.view).first)
+        XCTAssertFalse(wifiSwitch.isOn, "Off by default")
+        wifiSwitch.setOn(true, animated: false)
+        wifiSwitch.sendActions(for: .valueChanged)
+        settle(1.0)
+        XCTAssertTrue(ImportUploadPolicy.load().wifiOnly, "The switch is persisted")
+        try writeArtifact(capture(window), named: "import-scope-4-one-type-chosen-wifi-only-on.png")
+    }
+
+    @MainActor
+    func testEvidenceImportOnScreenKeepsAwakeThenWaitsForWifi() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["CONDUIT_EVIDENCE_DIR"] != nil)
+        let savedWifiOnly = ImportUploadPolicy.load().wifiOnly
+        ImportUploadPolicy.save(wifiOnly: true)
+        defer { ImportUploadPolicy.save(wifiOnly: savedWifiOnly) }
+        UIApplication.shared.isIdleTimerDisabled = false
+
+        let (database, webhookID) = try makeDatabase()
+        var webhook = try XCTUnwrap(WebhookConfigDAO(database).first())
+        webhook.outboxCap = 1
+        try WebhookConfigDAO(database).save(&webhook)
+        try OutboxDAO(database).stageImport(samples: [sample(steps, endMs: 1)], hkTypeId: steps.identifier,
+                                            webhookId: webhookID, isImport: true)
+
+        let gate = Gate()
+        let log = ReadLog()
+        var onWifi = false
+        var submitted: [Batcher.BatchResult] = []
+        let engine = SyncEngine(
+            database: database,
+            readImportPage: { type, _, before, _, _ in
+                log.record(type.identifier, before)
+                while !gate.isOpen { try await Task.sleep(nanoseconds: 20_000_000) }
+                // The page that hit the cap is read again once the outbox drains.
+                guard log.all.count <= 2 else {
+                    return AnchoredReader.Result(samples: [], deletedUuids: [], newAnchor: nil)
+                }
+                let endMs = Int64(((before ?? Date()).timeIntervalSince1970 - 60) * 1000)
+                return AnchoredReader.Result(samples: [self.sample(type, endMs: endMs)], deletedUuids: [], newAnchor: nil)
+            },
+            bearerToken: { "token" },
+            submitUpload: { batch, _, _ in
+                // A delivered upload deletes its rows (`Uploader.markSent`).
+                submitted.append(batch)
+                try? database.dbWriter.write { db in
+                    try db.execute(sql: "DELETE FROM outbox WHERE id IN (\(batch.rowIDs.map(String.init).joined(separator: ",")))")
+                }
+                return true
+            },
+            importUploadsAllowed: { onWifi }
+        )
+        let runner = ImportRunner(database: database, engine: engine, coordinator: .shared, probe: NoFloorsProbe())
+
+        let (window, host) = try presentImportHistory(AppState(database: database))
+        defer { window.isHidden = true }
+
+        let end = Calendar.current.startOfDay(for: Date().addingTimeInterval(-7 * 86_400))
+        let hrvType = hrv
+        let run = Task.detached {
+            await runner.start(range: .custom, since: end.addingTimeInterval(-30 * 86_400), until: end,
+                               types: [hrvType], chosenTypeIDs: [hrvType.identifier])
+        }
+
+        // Reading: the screen keeps the iPhone awake.
+        try await waitUntil { UIApplication.shared.isIdleTimerDisabled }
+        XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled, "An import running on screen keeps the iPhone awake")
+        try writeArtifact(capture(window), named: "import-scope-5-importing-screen-kept-awake.png")
+
+        // Staging hits the cap, and on cellular with Wi-Fi only on the upload waits.
+        gate.release()
+        try await waitUntil { ImportRunCoordinator.shared.isWaitingForNetwork && !UIApplication.shared.isIdleTimerDisabled }
+        settle(1.0)
+        XCTAssertTrue(ImportRunCoordinator.shared.isWaitingForNetwork)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled, "Waiting for Wi-Fi gives the idle timer back")
+        XCTAssertNotNil(findLabel(SettingsViewModel.waitingForNetworkText(wifiOnly: true), in: host.view))
+        XCTAssertTrue(submitted.isEmpty, "Nothing is uploaded off Wi-Fi")
+        try writeArtifact(capture(window), named: "import-scope-6-waiting-for-wifi-idle-timer-back.png")
+
+        // Wi-Fi returns: the held import uploads and the run finishes.
+        onWifi = true
+        let outcome = await run.value
+        XCTAssertEqual(outcome.status, .completed)
+        XCTAssertEqual(try ImportProgressDAO(database).currentRun()?.status, .completed, "The run row is completed")
+        try await waitUntil(timeout: 10) { !UIApplication.shared.isIdleTimerDisabled }
+        settle(1.0)
+        XCTAssertEqual(Set(log.all.map(\.type)), [hrv.identifier], "Only the chosen type is read")
+        XCTAssertEqual(log.all.first?.before, end, "Reading starts at the end date, not now")
+        XCTAssertFalse(submitted.isEmpty)
+        XCTAssertTrue(submitted.allSatisfy(\.isImport))
+        XCTAssertGreaterThan(outcome.staged, 0, "The chosen type's history was staged and sent")
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled, "A finished import gives the idle timer back")
+        try writeArtifact(capture(window), named: "import-scope-7-finished-after-wifi-returns.png")
+    }
+
+    // MARK: Evidence helpers
+
+    /// SwiftUI only builds its accessibility tree (labels, activatable rows)
+    /// when an assistive client is on; turn on the automation client, as KIF
+    /// does, so the test can read row text and activate Button rows.
+    private func enableAutomationAccessibility() -> () -> Void {
+        guard let handle = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW),
+              let setSym = dlsym(handle, "_AXSSetAutomationEnabled"),
+              let getSym = dlsym(handle, "_AXSAutomationEnabled") else { return {} }
+        typealias Setter = @convention(c) (Int32) -> Void
+        typealias Getter = @convention(c) () -> Int32
+        let set = unsafeBitCast(setSym, to: Setter.self)
+        let previous = unsafeBitCast(getSym, to: Getter.self)()
+        set(1)
+        return { set(previous) }
+    }
+
+    @MainActor
+    private func presentImportHistory(_ app: AppState) throws -> (UIWindow, UIViewController) {
+        // The test host's scene may still be connecting when the first test starts.
+        let sceneDeadline = Date().addingTimeInterval(10)
+        while UIApplication.shared.connectedScenes.isEmpty && Date() < sceneDeadline { settle(0.1) }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        // The app's WindowGroup reports an active scene phase; a bare hosting
+        // controller in a test window does not, so supply what the app does.
+        let host = UIHostingController(rootView: SettingsView().environment(app).environment(\.scenePhase, .active))
+        let window = UIWindow(windowScene: scene)
+        window.overrideUserInterfaceStyle = .light
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        settle(1.5)
+        let settings = try mainCollection(host.view)
+        // Settings' "History" section sits directly above "About" (the last section).
+        let row = IndexPath(item: 0, section: settings.numberOfSections - 2)
+        settings.scrollToItem(at: row, at: .centeredVertically, animated: false)
+        settle(0.5)
+        settings.delegate?.collectionView?(settings, didSelectItemAt: row)
+        settle(2.0)
+        return (window, host)
+    }
+
+    @MainActor
+    private func firstNavigationController(_ root: UIViewController) -> UINavigationController? {
+        if let nav = root as? UINavigationController { return nav }
+        for child in root.children { if let nav = firstNavigationController(child) { return nav } }
+        return nil
+    }
+
+    /// The visible list: the on-screen collection view with the most content.
+    @MainActor
+    private func mainCollection(_ view: UIView) throws -> UICollectionView {
+        try XCTUnwrap(views(UICollectionView.self, in: view)
+            .filter { $0.window != nil && !$0.isHidden && $0.alpha > 0 && $0.bounds.width > 0 }
+            .filter { coll in
+                guard let window = coll.window else { return false }
+                return coll.convert(coll.bounds, to: window).intersects(window.bounds)
+            }
+            .max { $0.contentSize.height < $1.contentSize.height })
+    }
+
+    /// Every label/value SwiftUI exposes under `root`, through the
+    /// accessibility tree (SwiftUI draws text without UILabels).
+    @MainActor
+    private func texts(in root: NSObject) -> [String] {
+        var out: [String] = []
+        var seen = Set<ObjectIdentifier>()
+        func walk(_ object: NSObject, _ depth: Int) {
+            guard depth < 40, seen.insert(ObjectIdentifier(object)).inserted else { return }
+            if let label = object.accessibilityLabel, !label.isEmpty { out.append(label) }
+            if let value = object.accessibilityValue, !value.isEmpty { out.append(value) }
+            if let label = object as? UILabel, let text = label.text { out.append(text) }
+            if let elements = object.accessibilityElements as? [NSObject] {
+                elements.forEach { walk($0, depth + 1) }
+            } else {
+                let count = object.accessibilityElementCount()
+                if count != NSNotFound, count > 0 {
+                    (0..<count).compactMap { object.accessibilityElement(at: $0) as? NSObject }.forEach { walk($0, depth + 1) }
+                }
+            }
+            (object as? UIView)?.subviews.forEach { walk($0, depth + 1) }
+        }
+        walk(root, 0)
+        return out
+    }
+
+    /// Activate the accessibility element labelled `text` under `root`.
+    @MainActor
+    private func activate(_ text: String, in root: NSObject) -> Bool {
+        var seen = Set<ObjectIdentifier>()
+        func walk(_ object: NSObject, _ depth: Int) -> Bool {
+            guard depth < 40, seen.insert(ObjectIdentifier(object)).inserted else { return false }
+            if object.accessibilityLabel?.contains(text) == true, object.accessibilityActivate() { return true }
+            if let elements = object.accessibilityElements as? [NSObject] {
+                if elements.contains(where: { walk($0, depth + 1) }) { return true }
+            } else {
+                let count = object.accessibilityElementCount()
+                if count != NSNotFound, count > 0,
+                   (0..<count).compactMap({ object.accessibilityElement(at: $0) as? NSObject })
+                    .contains(where: { walk($0, depth + 1) }) { return true }
+            }
+            return (object as? UIView)?.subviews.contains { walk($0, depth + 1) } ?? false
+        }
+        return walk(root, 0)
+    }
+
+    @MainActor
+    private func findLabel(_ text: String, in view: UIView) -> String? {
+        texts(in: view).first { $0.contains(text) }
+    }
+
+    @MainActor
+    private func views<T: UIView>(_ type: T.Type, in view: UIView) -> [T] {
+        ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { views(type, in: $0) }
+    }
+
+    @MainActor
+    private func capture(_ window: UIWindow) throws -> Data {
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        return try XCTUnwrap(image.pngData())
+    }
+
+    @MainActor
+    private func settle(_ seconds: TimeInterval) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+    }
+
+    @MainActor
+    private func waitUntil(timeout: TimeInterval = 15, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            settle(0.05)
+            try await Task.sleep(nanoseconds: 20_000_000)
         }
     }
 }
