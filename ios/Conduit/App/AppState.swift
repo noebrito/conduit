@@ -56,6 +56,21 @@ final class AppState {
 
     private(set) var isOnboardingComplete: Bool
 
+    /// The opt-in "sync has stopped" notification. See `SyncStoppedAlert`.
+    @ObservationIgnored
+    let syncStoppedAlert: SyncStoppedAlertCoordinator
+    /// The alert input last evaluated from the status observation, so status
+    /// changes that leave it untouched queue no evaluation. Every delivery
+    /// stamps a new `lastSyncedAt` and so still queues one, but the plan only
+    /// touches the notification center when the pending alert would otherwise
+    /// fire meaningfully early (see `SyncStoppedAlert.rescheduleSlack`).
+    /// Main queue only.
+    @ObservationIgnored
+    private var lastSyncStoppedAlertInput: SyncStoppedAlert.Observation?
+    /// Bumped when the user taps the sync-stopped notification; the tab view
+    /// switches to Home and Home scrolls to its status and recovery line.
+    private(set) var homeRecoveryRequest = 0
+
     /// The current sync status, recomputed on every relevant database change by
     /// the one observation this app runs for it.
     ///
@@ -163,9 +178,11 @@ final class AppState {
     init(
         database: AppDatabase,
         reloadTimelines: @escaping @Sendable () -> Void = { WidgetCenter.shared.reloadAllTimelines() },
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        syncStoppedAlert: SyncStoppedAlertCoordinator = SyncStoppedAlertCoordinator()
     ) {
         let store = HKHealthStore()
+        self.syncStoppedAlert = syncStoppedAlert
         self.database = database
         self.reloadTimelines = reloadTimelines
         self.now = now
@@ -221,8 +238,14 @@ final class AppState {
                 self.statusObservationFailures = 0
                 self.status = home
                 MainActor.assumeIsolated { self.reviewPrompt.invalidate() }
-                guard countsAreFresh else { return }
                 let snapshot = AppState.widgetSnapshot(from: home, importHeadline: importHeadline)
+                let alertInput = AppState.syncStoppedAlertObservation(from: snapshot)
+                if alertInput != self.lastSyncStoppedAlertInput {
+                    self.lastSyncStoppedAlertInput = alertInput
+                    let alert = self.syncStoppedAlert
+                    Task { await alert.evaluate(alertInput) }
+                }
+                guard countsAreFresh else { return }
                 let isForeground = self.statusFetchState.withLock { $0.isForeground }
                 self.statusSnapshotQueue.async { [weak self] in
                     self?.persistStatusSnapshot(snapshot, isForeground: isForeground)
@@ -312,9 +335,10 @@ final class AppState {
     func flushStatusSnapshot(reloadingAnyNewStamp: Bool = false) async {
         let database = self.database
         let fetchState = statusFetchState
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        let latest = await withCheckedContinuation { (continuation: CheckedContinuation<ConduitStatusSnapshot?, Never>) in
             statusSnapshotQueue.async { [weak self] in
-                defer { continuation.resume() }
+                var latest: ConduitStatusSnapshot?
+                defer { continuation.resume(returning: latest) }
                 let (isDue, isForeground) = fetchState.withLock { state in
                     defer { state.hasUnflushedFetch = false }
                     return (state.hasUnflushedFetch, state.isForeground)
@@ -323,6 +347,7 @@ final class AppState {
                 let isForegroundRule = isForeground || reloadingAnyNewStamp
                 guard isDue else {
                     if let snapshot = self.lastPersistedStatusSnapshot {
+                        latest = snapshot
                         self.persistStatusSnapshot(snapshot, ignoringIntervalFloor: true, isForeground: isForegroundRule)
                     }
                     return
@@ -335,6 +360,7 @@ final class AppState {
                             importHeadline: AppState.importHeadline(for: importRun)
                         )
                     }
+                    latest = snapshot
                     if !self.persistStatusSnapshot(snapshot, ignoringIntervalFloor: true, isForeground: isForegroundRule) {
                         fetchState.withLock { $0.hasUnflushedFetch = true }
                     }
@@ -344,6 +370,38 @@ final class AppState {
                 }
             }
         }
+        // Every wake ends here, so this is where an overdue incident is
+        // caught up and a fresh sync re-arms the alert, even when the
+        // observation's own evaluation is still queued.
+        if let latest {
+            await syncStoppedAlert.evaluate(AppState.syncStoppedAlertObservation(from: latest))
+        }
+    }
+
+    // MARK: - Sync-stopped alert
+
+    static func syncStoppedAlertObservation(from snapshot: ConduitStatusSnapshot) -> SyncStoppedAlert.Observation {
+        SyncStoppedAlert.Observation(
+            lastSyncedAt: snapshot.lastSyncedAt,
+            receiverRejectedStatus: snapshot.receiverRejectedStatus
+        )
+    }
+
+    /// Re-plans the alert against the current status — after its settings
+    /// change, which no database write signals.
+    @MainActor
+    func refreshSyncStoppedAlert() async {
+        let input = AppState.syncStoppedAlertObservation(
+            from: AppState.widgetSnapshot(from: status, importHeadline: nil)
+        )
+        lastSyncStoppedAlertInput = input
+        await syncStoppedAlert.evaluate(input)
+    }
+
+    /// The user tapped the sync-stopped notification.
+    @MainActor
+    func openHomeRecovery() {
+        homeRecoveryRequest += 1
     }
 
     /// Re-arms the observation after a failed fetch, on a doubling backoff.

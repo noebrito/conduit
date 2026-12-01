@@ -35,6 +35,21 @@ final class SettingsViewModel {
     var forceFlushThreshold: Int = 200
     var outboxCap: Int = 50_000
 
+    // Sync-stopped alert (opt-in, off by default)
+    private(set) var syncAlertEnabled = false
+    private(set) var syncAlertPeriodHours = SyncStoppedAlert.defaultPeriodHours
+    /// The alert can't be delivered because notifications are off for
+    /// Conduit in the Settings app (asked once, then refused).
+    private(set) var syncAlertNotificationsDenied = false
+    /// The user tried to turn the alert on and permission was refused.
+    private(set) var syncAlertWasRefused = false
+    /// Whether to point the user at the Settings app: only when the alert is
+    /// on or was just asked for, never for someone who never opted in.
+    var showsSyncAlertPermissionNotice: Bool {
+        syncAlertNotificationsDenied && (syncAlertEnabled || syncAlertWasRefused)
+    }
+    private(set) var isChangingSyncAlert = false
+
     // Data types
     var enabledTypeIDs: Set<String> = []
     private var dataTypeConfigsByID: [String: DataTypeConfig] = [:]
@@ -157,6 +172,9 @@ final class SettingsViewModel {
     }
 
     func load() {
+        let alertSettings = appState.syncStoppedAlert.settings
+        syncAlertEnabled = alertSettings.isEnabled
+        syncAlertPeriodHours = alertSettings.periodHours
         do {
             let webhookDAO = WebhookConfigDAO(appState.database)
             if let config = try webhookDAO.first() {
@@ -1001,6 +1019,41 @@ enum ImportRange: String, CaseIterable, Identifiable {
 }
 
 extension SettingsViewModel {
+    /// Re-reads whether notifications are allowed; the user may have changed
+    /// it in the Settings app while this screen stayed mounted.
+    @MainActor
+    func refreshSyncAlertPermission() async {
+        syncAlertNotificationsDenied = await appState.syncStoppedAlert.notificationsDenied()
+    }
+
+    /// Turning the alert on is the only place notification permission is
+    /// asked for. A refusal leaves it off.
+    @MainActor
+    func setSyncAlertEnabled(_ isOn: Bool) async {
+        guard isOn != syncAlertEnabled, !isChangingSyncAlert else { return }
+        isChangingSyncAlert = true
+        defer { isChangingSyncAlert = false }
+        appState.reviewPrompt.suppressSession()
+        if isOn {
+            syncAlertEnabled = await appState.syncStoppedAlert.enable()
+            syncAlertWasRefused = !syncAlertEnabled
+        } else {
+            await appState.syncStoppedAlert.disable()
+            syncAlertEnabled = false
+            syncAlertWasRefused = false
+        }
+        syncAlertNotificationsDenied = await appState.syncStoppedAlert.notificationsDenied()
+        await appState.refreshSyncStoppedAlert()
+    }
+
+    @MainActor
+    func setSyncAlertPeriod(hours: Int) async {
+        guard hours != syncAlertPeriodHours else { return }
+        syncAlertPeriodHours = hours
+        await appState.syncStoppedAlert.setPeriodHours(hours)
+        await appState.refreshSyncStoppedAlert()
+    }
+
     static let minIntervalOptions: [(label: String, seconds: Int)] = [
         ("5 minutes", 300),
         ("15 minutes", 900),

@@ -1,4 +1,5 @@
 import UIKit
+import UserNotifications
 import os
 
 private let logger = Logger(subsystem: "dev.noebrito.Conduit", category: "AppDelegate")
@@ -18,6 +19,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // Finish any tip that completed outside the purchase call (Ask to Buy,
         // interrupted payment). Purely local StoreKit; it grants nothing.
         TipTransactionObserver.shared.start()
+        // Must be set before launch returns, or a tap that cold-launches the
+        // app on the sync-stopped notification is never delivered.
+        UNUserNotificationCenter.current().delegate = self
         // Register the BGAppRefreshTask handler. This MUST run synchronously before
         // launch returns — iOS requires every task handler to be registered by the
         // end of launch. It's the fallback that drains the outbox when HealthKit
@@ -76,5 +80,24 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             return
         }
         Uploader.shared.backgroundCompletionHandler = completionHandler
+    }
+}
+
+extension AppDelegate: UNUserNotificationCenterDelegate {
+    /// Tapping the sync-stopped alert opens Home's status and recovery line.
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        guard response.notification.request.identifier == SyncStoppedAlert.notificationID else { return }
+        await AppState.shared.openHomeRecovery()
+    }
+
+    /// Show the alert even if Conduit is open when it fires.
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
     }
 }
