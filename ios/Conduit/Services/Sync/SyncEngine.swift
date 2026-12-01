@@ -23,6 +23,9 @@ actor SyncEngine {
     private let batcher: Batcher
     private let bearerToken: @MainActor () -> String?
     private let submitUpload: @MainActor (Batcher.BatchResult, String, String) -> Bool
+    /// Whether import rows may be uploaded on the current network
+    /// (`ImportUploadPolicy`). Injectable so tests don't depend on the host's path.
+    private let importUploadsAllowed: () -> Bool
     private let keychain: KeychainStore
     private let logger = Logger(subsystem: "dev.noebrito.Conduit", category: "SyncEngine")
 
@@ -67,7 +70,8 @@ actor SyncEngine {
         scanWorkouts: ((Date?, Date?, Int) async throws -> [HKWorkout])? = nil,
         readRoutes: ((HKWorkout) async throws -> [Conduit_V1_Sample])? = nil,
         bearerToken: (@MainActor () -> String?)? = nil,
-        submitUpload: (@MainActor (Batcher.BatchResult, String, String) -> Bool)? = nil
+        submitUpload: (@MainActor (Batcher.BatchResult, String, String) -> Bool)? = nil,
+        importUploadsAllowed: (() -> Bool)? = nil
     ) {
         self.database = database
         let reader = AnchoredReader(store: store)
@@ -90,6 +94,9 @@ actor SyncEngine {
         self.batcher = Batcher(database: database)
         self.bearerToken = bearerToken ?? { keychain.webhookBearerToken }
         self.submitUpload = submitUpload ?? { uploader.upload(batch: $0, webhookURL: $1, bearerToken: $2) }
+        self.importUploadsAllowed = importUploadsAllowed ?? { [path = NetworkPathObserver.shared] in
+            ImportUploadPolicy.load().allowsImportUploads(on: path.current)
+        }
         self.keychain = keychain
         // Default throttle; replaced from stored webhook config on first use.
         self.throttle = Throttle(minInterval: 900, forceFlushThreshold: 200)
@@ -210,7 +217,9 @@ actor SyncEngine {
                 await captureRecentRoutes(webhookID: webhookID, cap: webhook.outboxCap)
             }
 
-            let pendingCount = try outboxDAO.count(state: .pending)
+            // Import rows held for the network can't be sent, so they mustn't
+            // force a flush either.
+            let pendingCount = try outboxDAO.count(state: .pending, includeImportRows: importUploadsAllowed())
             guard throttle.shouldFlush(pendingCount: pendingCount) else {
                 logger.debug("Throttle gate closed (pending=\(pendingCount))")
                 return
@@ -316,7 +325,7 @@ actor SyncEngine {
             return (0, false)
         }
         let staged = try outboxDAO.stageImport(samples: samples,
-            hkTypeId: HealthDataType.workoutRoute.identifier, webhookId: webhookID, cap: cap)
+            hkTypeId: HealthDataType.workoutRoute.identifier, webhookId: webhookID, isImport: false, cap: cap)
         if !staged.hitCap { workoutsWithCapturedRoute.insert(workout.uuid.uuidString) }
         return staged
     }
@@ -381,7 +390,8 @@ actor SyncEngine {
         startCursor: Date? = nil,
         isCancelled: @escaping () -> Bool = { Task.isCancelled },
         onProgress: @escaping (Int) -> Void = { _ in },
-        onCheckpoint: @escaping (Date?, Int) throws -> Void = { _, _ in }
+        onCheckpoint: @escaping (Date?, Int) throws -> Void = { _, _ in },
+        onWaitingForNetwork: @escaping (Bool) -> Void = { _ in }
     ) async throws -> HistoryImporter.Summary {
         guard let webhook = try webhookConfigDAO.first(), let webhookID = webhook.id else {
             logger.error("importHistory: no webhook configured")
@@ -412,7 +422,8 @@ actor SyncEngine {
                 startCursor: startCursor,
                 isCancelled: isCancelled,
                 onProgress: onProgress,
-                onCheckpoint: onCheckpoint
+                onCheckpoint: onCheckpoint,
+                onWaitingForNetwork: onWaitingForNetwork
             )
         }
 
@@ -438,6 +449,7 @@ actor SyncEngine {
                     samples: samples,
                     hkTypeId: typeIdentifier,
                     webhookId: webhookID,
+                    isImport: true,
                     cap: webhook.outboxCap
                 )
             },
@@ -448,7 +460,8 @@ actor SyncEngine {
                     webhook: webhook,
                     webhookID: webhookID,
                     resumeThreshold: resumeThreshold,
-                    isCancelled: isCancelled
+                    isCancelled: isCancelled,
+                    onWaitingForNetwork: onWaitingForNetwork
                 )
             }
         )
@@ -482,7 +495,8 @@ actor SyncEngine {
         startCursor: Date?,
         isCancelled: @escaping () -> Bool,
         onProgress: @escaping (Int) -> Void,
-        onCheckpoint: @escaping (Date?, Int) throws -> Void
+        onCheckpoint: @escaping (Date?, Int) throws -> Void,
+        onWaitingForNetwork: @escaping (Bool) -> Void
     ) async throws -> HistoryImporter.Summary {
         let routeTypeID = HealthDataType.workoutRoute.identifier
         let resumeThreshold = max(0, webhook.outboxCap - pageSize)
@@ -525,6 +539,7 @@ actor SyncEngine {
                     samples: samples,
                     hkTypeId: routeTypeID,
                     webhookId: webhookID,
+                    isImport: true,
                     cap: webhook.outboxCap
                 )
                 if result.hitCap {
@@ -535,7 +550,8 @@ actor SyncEngine {
                         webhook: webhook,
                         webhookID: webhookID,
                         resumeThreshold: resumeThreshold,
-                        isCancelled: isCancelled
+                        isCancelled: isCancelled,
+                        onWaitingForNetwork: onWaitingForNetwork
                     ) else {
                         staged += result.inserted
                         try onCheckpoint(cursor, staged)
@@ -547,6 +563,7 @@ actor SyncEngine {
                         samples: samples,
                         hkTypeId: routeTypeID,
                         webhookId: webhookID,
+                        isImport: true,
                         cap: webhook.outboxCap
                     )
                     result.inserted += retried.inserted
@@ -583,15 +600,32 @@ actor SyncEngine {
     /// the outbox (`Uploader.commitSent`), so `totalCount` falls as batches land.
     /// We re-kick a flush each poll so the background session keeps pulling the
     /// next pending batch even though no observer wake is firing during an import.
+    ///
+    /// While the network doesn't allow import uploads (Low Data Mode, or not on
+    /// Wi-Fi with the Wi-Fi-only switch on), nothing is stuck — the user asked
+    /// for this — so the timeout clock doesn't run; the wait is reported through
+    /// `onWaitingForNetwork` and ends on a cancel or a background pause like any
+    /// other.
     private func drainBelowCap(
         webhook: WebhookConfig,
         webhookID: Int64,
         resumeThreshold: Int,
-        isCancelled: @escaping () -> Bool = { Task.isCancelled }
+        isCancelled: @escaping () -> Bool = { Task.isCancelled },
+        onWaitingForNetwork: @escaping (Bool) -> Void = { _ in }
     ) async -> Bool {
-        let deadline = Date().addingTimeInterval(SyncEngine.importDrainTimeout)
+        var deadline = Date().addingTimeInterval(SyncEngine.importDrainTimeout)
+        var waitingForNetwork = false
+        defer { if waitingForNetwork { onWaitingForNetwork(false) } }
         while Date() < deadline {
             if isCancelled() { return false }
+            let held = !importUploadsAllowed()
+            if held != waitingForNetwork {
+                waitingForNetwork = held
+                onWaitingForNetwork(held)
+            }
+            if held {
+                deadline = Date().addingTimeInterval(SyncEngine.importDrainTimeout)
+            }
             _ = try? await flush()
             try? await Task.sleep(nanoseconds: UInt64(SyncEngine.importDrainPollInterval * 1_000_000_000))
             let total = (try? outboxDAO.totalCount()) ?? webhook.outboxCap
@@ -836,13 +870,15 @@ actor SyncEngine {
         }
 
         let deviceID = keychain.deviceID
+        let importsAllowed = importUploadsAllowed()
         // `webhook` is the snapshot the submit step below revalidates, so the
         // exclusion always matches the URL the batch is actually sent to.
         guard let batch = try batcher.buildBatch(
             webhookID: webhookID,
             limit: webhook.batchMaxSize,
             deviceID: deviceID,
-            excludingTypeIDs: DemoReceiver.blockedTypeIDs(forURL: webhook.url)
+            excludingTypeIDs: DemoReceiver.blockedTypeIDs(forURL: webhook.url),
+            includeImportRows: importsAllowed
         ) else {
             logger.debug("Nothing to upload")
             // An empty flush is still a successful sync only when the outbox
@@ -855,10 +891,12 @@ actor SyncEngine {
             // so a "Synced just now" status while it sits there is misleading
             // — this is what let a stuck outbox report success. When pending
             // rows exist but are all in backoff, there IS undelivered data
-            // too, so we don't claim a fresh sync either way.
+            // too, so we don't claim a fresh sync either way. Import rows the
+            // network is holding (Wi-Fi only, Low Data Mode) are the user's
+            // choice, not undelivered live data, so they don't count.
             let drained = SyncEngine.outboxIsFullyDrained(
-                pendingCount: try outboxDAO.count(state: .pending),
-                inflightCount: try outboxDAO.count(state: .inflight)
+                pendingCount: try outboxDAO.count(state: .pending, includeImportRows: importsAllowed),
+                inflightCount: try outboxDAO.count(state: .inflight, includeImportRows: importsAllowed)
             )
             if drained {
                 try SyncStateDAO(database).setLastSyncedAt()

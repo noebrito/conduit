@@ -192,8 +192,9 @@ wake, background `BGAppRefreshTask`) updates it consistently:
   returned nil) only when `SyncEngine.outboxIsFullyDrained` reports **both** zero pending rows
   **and** zero `.inflight` rows — a clean, up-to-date outbox. If pending rows exist but are all in
   backoff, or a batch is still (or stuck) `.inflight`, there IS undelivered data, so it does not
-  claim a fresh sync. See "Stuck `.inflight` outbox rows" below for why the inflight half of this
-  check was added.
+  claim a fresh sync. Import rows the current network is holding (`ImportUploadPolicy`: Wi-Fi only,
+  Low Data Mode) are left out of both counts — the user chose to hold them. See "Stuck `.inflight`
+  outbox rows" below for why the inflight half of this check was added.
 
 `HomeViewModel` (`ViewModels/HomeViewModel.swift`): `deriveStatus(lastSynced:latestDelivery:)` is
 the pure status resolver (a fresh delivery failure newer than the last success shows `.error`,

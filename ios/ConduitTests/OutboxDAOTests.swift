@@ -302,7 +302,8 @@ final class OutboxDAOTests: XCTestCase {
         let result = try outbox.stageImport(
             samples: [makeSample(uuid: "hist-1"), makeSample(uuid: "hist-2")],
             hkTypeId: heartRateID,
-            webhookId: webhookId
+            webhookId: webhookId,
+            isImport: true
         )
 
         XCTAssertEqual(result.inserted, 2)
@@ -321,7 +322,8 @@ final class OutboxDAOTests: XCTestCase {
         let result = try outbox.stageImport(
             samples: [makeSample(uuid: "shared"), makeSample(uuid: "new")],
             hkTypeId: heartRateID,
-            webhookId: webhookId
+            webhookId: webhookId,
+            isImport: true
         )
 
         XCTAssertEqual(result.inserted, 1, "Only the genuinely new sample is inserted")
@@ -335,6 +337,7 @@ final class OutboxDAOTests: XCTestCase {
             samples: samples,
             hkTypeId: heartRateID,
             webhookId: webhookId,
+            isImport: true,
             cap: 4
         )
 
@@ -399,6 +402,7 @@ final class OutboxDAOTests: XCTestCase {
             samples: firstPage,
             hkTypeId: heartRateID,
             webhookId: webhookId,
+            isImport: true,
             cap: 4
         )
         XCTAssertEqual(first.inserted, 4)
@@ -410,6 +414,7 @@ final class OutboxDAOTests: XCTestCase {
             samples: [makeSample(uuid: "imp-b-0")],
             hkTypeId: heartRateID,
             webhookId: webhookId,
+            isImport: true,
             cap: 4
         )
         XCTAssertEqual(stillFull.inserted, 0)
@@ -427,6 +432,7 @@ final class OutboxDAOTests: XCTestCase {
             samples: [makeSample(uuid: "imp-b-1"), makeSample(uuid: "imp-b-2")],
             hkTypeId: heartRateID,
             webhookId: webhookId,
+            isImport: true,
             cap: 4
         )
         XCTAssertEqual(resumed.inserted, 2, "Import resumes staging once the outbox drains below cap")
@@ -665,7 +671,7 @@ final class OutboxDAOTests: XCTestCase {
         let importOutbox = OutboxDAO(importDB)
         _ = try importOutbox.stageImport(
             samples: (0..<7).map { makeSample(uuid: "s-\($0)") },
-            hkTypeId: heartRateID, webhookId: importWebhookId, syncedAt: syncedAt)
+            hkTypeId: heartRateID, webhookId: importWebhookId, isImport: true, syncedAt: syncedAt)
         XCTAssertEqual(try StagedDailyCountDAO(importDB).count(on: syncedAt), baselineTally,
                        "stageImport batched tally must equal the per-sample baseline")
     }

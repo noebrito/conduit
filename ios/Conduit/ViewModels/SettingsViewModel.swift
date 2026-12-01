@@ -57,6 +57,21 @@ final class SettingsViewModel {
     // Import history (explicit opt-in)
     var importRange: ImportRange = .last30Days
     var customImportStart: Date = Calendar.current.date(byAdding: .month, value: -6, to: Date()) ?? Date()
+    /// The last day to import; `nil` (the default) means up to now, read when
+    /// the import starts. It can't be earlier than the start date
+    /// (`effectiveImportEndDate`).
+    var importEndDate: Date?
+    /// "Data types": every enabled type (the default), or only `importChosenTypeIDs`.
+    var importAllTypes = true
+    var importChosenTypeIDs: Set<String> = []
+    /// "Upload imports on Wi-Fi only" (`ImportUploadPolicy`). Off by default.
+    private(set) var importWifiOnly = ImportUploadPolicy.load().wifiOnly
+    /// The live import — whichever task drives it — is holding its uploads
+    /// until the network allows them (`ImportRunCoordinator`).
+    private(set) var importWaitingForNetwork = false
+    /// The resumable run whose choices were last restored onto the screen, so
+    /// returning from the type chooser doesn't overwrite edits made since.
+    private var restoredImportRunId: String?
     var isImporting = false
     var importProgressText: String = ""
     var importStagedCount: Int = 0
@@ -213,6 +228,14 @@ final class SettingsViewModel {
     /// freezing on the snapshot taken at `.onAppear`.
     func observeImportState() {
         guard importObservation == nil else { return }
+        importWaitingForNetwork = importCoordinator.isWaitingForNetwork
+        importCoordinator.onWaitingForNetworkChanged = { [weak self] waiting in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.importWaitingForNetwork = waiting
+                self.applyObservedImportState(run: self.importRun)
+            }
+        }
         // `checkpoint` writes the run row and the per-type rows in ONE
         // transaction, so tracking the run alone still sees every update.
         let observation = ValueObservation.tracking { db in
@@ -251,7 +274,9 @@ final class SettingsViewModel {
             hasLocalOutcomeCopy = false
         }
         guard !hasLocalOutcomeCopy else { return }
-        importProgressText = Self.statusText(for: run)
+        importProgressText = run.status == .running && importWaitingForNetwork
+            ? Self.waitingForNetworkText(wifiOnly: importWifiOnly)
+            : Self.statusText(for: run)
     }
 
     func stopObservingImportState() {
@@ -290,8 +315,14 @@ final class SettingsViewModel {
         // Only a resumable run's range may be restored: a finished run must never
         // silently revert a fresh picker choice (or make "Start Over" quote the
         // wrong range).
-        if run.status.isResumable, let range = ImportRange(rawValue: run.rangeId) {
+        if run.status.isResumable, run.runId != restoredImportRunId,
+           let range = ImportRange(rawValue: run.rangeId) {
+            restoredImportRunId = run.runId
             importRange = range
+            importAllTypes = run.chosenTypeIDs == nil
+            importChosenTypeIDs = run.chosenTypeIDs ?? []
+            // The stored bound is the start of the day after the chosen one.
+            importEndDate = run.rangeEnd.map { $0.addingTimeInterval(-1) }
         }
         guard !preserveOutcome else {
             markLocalOutcomeCopy()
@@ -430,6 +461,14 @@ final class SettingsViewModel {
     var enabledSensitiveCategories: [HealthCategory] {
         HealthCategory.allCases.filter { category in
             HealthTypeRegistry.shared.types(in: category).contains { $0.isSensitive && enabledTypeIDs.contains($0.identifier) }
+        }
+    }
+
+    /// The sensitive groups the next import would cover, for its confirmation.
+    var importSensitiveCategories: [HealthCategory] {
+        let ids = Set(importTypes.map(\.identifier))
+        return HealthCategory.allCases.filter { category in
+            HealthTypeRegistry.shared.types(in: category).contains { $0.isSensitive && ids.contains($0.identifier) }
         }
     }
 
@@ -572,6 +611,78 @@ final class SettingsViewModel {
     /// (no floor), which the reader turns into a predicate-less all-history read.
     var importStartDate: Date? {
         importRange.startDate(now: Date(), customStart: customImportStart)
+    }
+
+    /// Every enabled type, in registry order.
+    var enabledImportTypes: [HealthDataType] {
+        HealthTypeRegistry.shared.all.filter { enabledTypeIDs.contains($0.identifier) }
+    }
+
+    /// The types a new import covers: every enabled type, or the chosen few.
+    var importTypes: [HealthDataType] {
+        ImportRunner.scopedTypes(enabledImportTypes, chosen: importAllTypes ? nil : importChosenTypeIDs)
+    }
+
+    /// Whether the screen's choices leave something to import.
+    var canStartImport: Bool { !importTypes.isEmpty }
+
+    @MainActor
+    func toggleImportType(_ typeID: String) {
+        if importChosenTypeIDs.contains(typeID) {
+            importChosenTypeIDs.remove(typeID)
+        } else {
+            importChosenTypeIDs.insert(typeID)
+        }
+    }
+
+    /// The earliest end date the picker offers: the start date's day.
+    var importEndLowerBound: Date {
+        importStartDate.map { Calendar.current.startOfDay(for: $0) } ?? .distantPast
+    }
+
+    /// The chosen end date, never earlier than the start date — a range change
+    /// after picking an end date can't leave the window inside out.
+    var effectiveImportEndDate: Date {
+        max(importEndDate ?? Date(), importEndLowerBound)
+    }
+
+    /// Picking today means up to now, not up to the moment it was picked.
+    func setImportEndDate(_ date: Date) {
+        importEndDate = Calendar.current.isDateInToday(date) ? nil : date
+    }
+
+    /// The upper paging cursor handed to the importer: `nil` (up to `now`)
+    /// when no end date is chosen or it is today or later, otherwise the end of
+    /// the chosen day.
+    func importUpperBound(now: Date = Date()) -> Date? {
+        guard let importEndDate else { return nil }
+        return SettingsViewModel.importUpperBound(endDate: max(importEndDate, importEndLowerBound), now: now)
+    }
+
+    static func importUpperBound(endDate: Date, now: Date, calendar: Calendar = .current) -> Date? {
+        let dayAfter = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: endDate))
+        guard let dayAfter, dayAfter <= now else { return nil }
+        return dayAfter
+    }
+
+    /// Flip "Upload imports on Wi-Fi only". Turning it off sends whatever it
+    /// was holding right away.
+    @MainActor
+    func setImportWifiOnly(_ isOn: Bool) {
+        appState.reviewPrompt.suppressSession()
+        guard isOn != importWifiOnly else { return }
+        importWifiOnly = isOn
+        ImportUploadPolicy.save(wifiOnly: isOn)
+        guard !isOn else { return }
+        let engine = appState.syncEngine
+        resumeTask = Task { await engine.flushNow() }
+    }
+
+    /// Copy while an import holds its uploads for the network.
+    static func waitingForNetworkText(wifiOnly: Bool) -> String {
+        wifiOnly
+            ? "Waiting for Wi-Fi to upload. Low Data Mode also holds import uploads. The import continues on its own once it can send."
+            : "Waiting to upload — Low Data Mode is on, and import uploads respect it. The import continues on its own once it can send."
     }
 
     /// Whether the chosen range warrants a stronger volume warning before it
@@ -734,9 +845,13 @@ final class SettingsViewModel {
             loadImportState(preserveOutcome: true)
         }
 
-        let types = HealthTypeRegistry.shared.all.filter { enabledTypeIDs.contains($0.identifier) }
+        // A resume hands the runner every enabled type and lets it narrow them
+        // to the run's own choice; a new run imports what the screen chose.
+        let types = resuming ? enabledImportTypes : importTypes
         guard !types.isEmpty else {
-            importProgressText = "No data types are enabled."
+            importProgressText = enabledImportTypes.isEmpty
+                ? "No data types are enabled."
+                : "Choose at least one data type to import."
             markLocalOutcomeCopy()
             return
         }
@@ -747,8 +862,9 @@ final class SettingsViewModel {
                 guard let self else { return }
                 self.importStagedCount = progress.stagedTotal
                 guard !self.isCancellingImport else { return }
-                self.importProgressText =
-                    "Importing \(progress.typeDisplayName) (\(progress.typeIndex + 1)/\(progress.typeCount))…"
+                self.importProgressText = progress.waitingForNetwork
+                    ? Self.waitingForNetworkText(wifiOnly: self.importWifiOnly)
+                    : "Importing \(progress.typeDisplayName) (\(progress.typeIndex + 1)/\(progress.typeCount))…"
             }
         }
 
@@ -760,7 +876,9 @@ final class SettingsViewModel {
             outcome = await runner.start(
                 range: importRange,
                 since: importStartDate,
+                until: importUpperBound(),
                 types: types,
+                chosenTypeIDs: importAllTypes ? nil : Set(types.map(\.identifier)),
                 onProgress: onProgress
             )
         }

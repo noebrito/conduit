@@ -115,6 +115,11 @@ final class Uploader: NSObject {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         let iosVersion = UIDevice.current.systemVersion
         request.setValue("Conduit/\(version) (iOS \(iosVersion))", forHTTPHeaderField: "User-Agent")
+        // Import batches respect Low Data Mode, and wait for Wi-Fi when the
+        // user asked for that; live batches go on any network.
+        let flags = ImportUploadPolicy.load().requestFlags(isImport: batch.isImport)
+        request.allowsExpensiveNetworkAccess = flags.allowsExpensive
+        request.allowsConstrainedNetworkAccess = flags.allowsConstrained
 
         // Write JSON body to a temp file; background URLSession requires file-based uploads.
         let tmpURL = FileManager.default

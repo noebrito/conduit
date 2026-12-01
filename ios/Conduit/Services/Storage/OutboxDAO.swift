@@ -51,7 +51,8 @@ struct OutboxDAO {
         hkTypeId: String,
         webhookId: Int64,
         createdAt: Date,
-        bumpTally: Bool = true
+        bumpTally: Bool = true,
+        isImport: Bool = false
     ) throws -> Bool {
         var sample = sample
         if case .workout(var workout)? = sample.value,
@@ -66,8 +67,8 @@ struct OutboxDAO {
             sql: """
                 INSERT OR IGNORE INTO outbox
                     (webhook_id, hk_sample_uuid, hk_type_id, payload_blob,
-                     created_at, state, attempt_count)
-                VALUES (?, ?, ?, ?, ?, ?, 0)
+                     created_at, state, attempt_count, is_import)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
                 """,
             arguments: [
                 webhookId,
@@ -76,6 +77,7 @@ struct OutboxDAO {
                 payload,
                 createdAt,
                 OutboxState.pending.rawValue,
+                isImport,
             ]
         )
         let inserted = db.changesCount > 0
@@ -187,8 +189,10 @@ struct OutboxDAO {
     ///     ingester removes the ghost document — preserving the §4.4
     ///     anchor-advance-with-enqueue atomicity. Empty for upsert-only reads, so
     ///     the flow is unchanged when there are no deletions.
-    ///   - cap: optional hard limit on total outbox rows. When set and the
-    ///     outbox is already at/over `cap`, ingest stops staging further samples
+    ///   - cap: optional hard limit on live outbox rows. Import rows don't
+    ///     count (`capCount`), so an import held for the network never stops
+    ///     live capture. When set and the live rows are already at/over `cap`,
+    ///     ingest stops staging further samples
     ///     as back-pressure. Crucially, if the cap forces us to drop any sample
     ///     the anchor is **NOT** advanced (see below) so nothing is lost. `nil`
     ///     disables the guard. Tombstones are tiny and correctness-critical, so
@@ -216,7 +220,7 @@ struct OutboxDAO {
                 return nil
             }
             var insertedCount = 0
-            var currentTotal = cap != nil ? try OutboxRow.fetchCount(db) : 0
+            var currentTotal = cap != nil ? try OutboxDAO.capCount(db, isImport: false) : 0
             var droppedForCap = false
             for sample in samples {
                 if let cap, currentTotal >= cap {
@@ -282,14 +286,25 @@ struct OutboxDAO {
 
     // MARK: - Import staging (enqueue-only, forward anchor untouched)
 
+    /// The rows a staging pass counts against the outbox cap. Import staging
+    /// counts every row, so an import stays bounded by the cap; live staging
+    /// counts only live rows, so import rows held for the network
+    /// (`ImportUploadPolicy`) never stop live capture.
+    static func capCount(_ db: Database, isImport: Bool) throws -> Int {
+        isImport
+            ? try OutboxRow.fetchCount(db)
+            : try OutboxRow.filter(Column("is_import") == false).fetchCount(db)
+    }
+
     /// Enqueue samples for historical import or workout-route capture WITHOUT
     /// advancing any HealthKit anchor. This is the sibling to `ingest(...)`: the live
     /// forward-capture anchor in `data_type_config` is left completely untouched,
     /// so importing history never rewinds ongoing incremental capture.
     /// Deduplication follows `enqueue`'s contract.
     ///
-    /// `cap` enforces the same outbox back-pressure guard as `ingest`: once the
-    /// outbox is at/over `cap`, staging stops and `hitCap` is `true` so the
+    /// `cap` enforces the same outbox back-pressure guard as `ingest`, counted
+    /// the way `capCount` does for `isImport`: once that count is at/over
+    /// `cap`, staging stops and `hitCap` is `true` so the
     /// caller can stop paging. Because no anchor is advanced here, nothing is
     /// lost by stopping — a later import (or the forward stream) re-reads the
     /// remaining samples once the outbox drains.
@@ -301,12 +316,13 @@ struct OutboxDAO {
         samples: [Conduit_V1_Sample],
         hkTypeId: String,
         webhookId: Int64,
+        isImport: Bool,
         cap: Int? = nil,
         syncedAt: Date = Date()
     ) throws -> (inserted: Int, hitCap: Bool) {
         try database.dbWriter.write { db in
             var insertedCount = 0
-            var currentTotal = cap != nil ? try OutboxRow.fetchCount(db) : 0
+            var currentTotal = cap != nil ? try OutboxDAO.capCount(db, isImport: isImport) : 0
             var hitCap = false
             for sample in samples {
                 if let cap, currentTotal >= cap {
@@ -319,7 +335,8 @@ struct OutboxDAO {
                     hkTypeId: hkTypeId,
                     webhookId: webhookId,
                     createdAt: syncedAt,
-                    bumpTally: false
+                    bumpTally: false,
+                    isImport: isImport
                 )
                 if inserted {
                     insertedCount += 1
@@ -438,11 +455,15 @@ struct OutboxDAO {
         }
     }
 
-    func count(state: OutboxState) throws -> Int {
+    /// Rows in `state`; `includeImportRows: false` leaves out import rows, for
+    /// callers that must ignore imports the network is holding.
+    func count(state: OutboxState, includeImportRows: Bool = true) throws -> Int {
         try database.dbWriter.read { db in
-            try OutboxRow
-                .filter(Column("state") == state.rawValue)
-                .fetchCount(db)
+            var request = OutboxRow.filter(Column("state") == state.rawValue)
+            if !includeImportRows {
+                request = request.filter(Column("is_import") == false)
+            }
+            return try request.fetchCount(db)
         }
     }
 

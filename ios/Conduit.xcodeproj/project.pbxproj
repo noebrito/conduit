@@ -83,6 +83,7 @@
 		CD0000000000000000000161 /* ObserverCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0000000000000000000160 /* ObserverCoordinator.swift */; };
 		CD0000000000000000000163 /* SyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0000000000000000000162 /* SyncEngine.swift */; };
 		CD0000000000000000000D11 /* SyncStoppedAlert.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0000000000000000000D10 /* SyncStoppedAlert.swift */; };
+		CD0000000000000000000E11 /* ImportUploadPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0000000000000000000E10 /* ImportUploadPolicy.swift */; };
 		CD00000000000000000001F1 /* HistoryImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD00000000000000000001F0 /* HistoryImporter.swift */; };
 		CD0000000000000000000165 /* Throttle.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0000000000000000000164 /* Throttle.swift */; };
 		CD0000000000000000000167 /* Batcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0000000000000000000166 /* Batcher.swift */; };
@@ -95,6 +96,7 @@
 		CD0000000000000000000177 /* UploaderResponseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0000000000000000000176 /* UploaderResponseTests.swift */; };
 		CD0000000000000000000C41 /* ReceiverRejectionRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0000000000000000000C40 /* ReceiverRejectionRecoveryTests.swift */; };
 		CD0000000000000000000D21 /* SyncStoppedAlertTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0000000000000000000D20 /* SyncStoppedAlertTests.swift */; };
+		CD0000000000000000000E21 /* ImportScopeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0000000000000000000E20 /* ImportScopeTests.swift */; };
 		CD0000000000000000000179 /* CrashRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0000000000000000000178 /* CrashRecoveryTests.swift */; };
 		CD0000000000000000000502 /* SnapshotTesting in Frameworks */ = {isa = PBXBuildFile; productRef = CD0000000000000000000501 /* SnapshotTesting */; };
 		CD0000000000000000000511 /* SnapshotSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD0000000000000000000510 /* SnapshotSupport.swift */; };
@@ -195,6 +197,7 @@
 		CD0000000000000000000160 /* ObserverCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObserverCoordinator.swift; sourceTree = "<group>"; };
 		CD0000000000000000000162 /* SyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncEngine.swift; sourceTree = "<group>"; };
 		CD0000000000000000000D10 /* SyncStoppedAlert.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncStoppedAlert.swift; sourceTree = "<group>"; };
+		CD0000000000000000000E10 /* ImportUploadPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportUploadPolicy.swift; sourceTree = "<group>"; };
 		CD00000000000000000001F0 /* HistoryImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryImporter.swift; sourceTree = "<group>"; };
 		CD0000000000000000000164 /* Throttle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Throttle.swift; sourceTree = "<group>"; };
 		CD0000000000000000000166 /* Batcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Batcher.swift; sourceTree = "<group>"; };
@@ -233,6 +236,7 @@
 		CD0000000000000000000176 /* UploaderResponseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploaderResponseTests.swift; sourceTree = "<group>"; };
 		CD0000000000000000000C40 /* ReceiverRejectionRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverRejectionRecoveryTests.swift; sourceTree = "<group>"; };
 		CD0000000000000000000D20 /* SyncStoppedAlertTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncStoppedAlertTests.swift; sourceTree = "<group>"; };
+		CD0000000000000000000E20 /* ImportScopeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImportScopeTests.swift; sourceTree = "<group>"; };
 		CD0000000000000000000178 /* CrashRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrashRecoveryTests.swift; sourceTree = "<group>"; };
 		CD0000000000000000000150 /* HealthTypeRegistryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthTypeRegistryTests.swift; sourceTree = "<group>"; };
 		CD00000000000000000001E0 /* HealthKitAuthorizerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthKitAuthorizerTests.swift; sourceTree = "<group>"; };
@@ -443,6 +447,7 @@
 				CD0000000000000000000162 /* SyncEngine.swift */,
 				CD000000000000000000C011 /* ShortcutSync.swift */,
 				CD0000000000000000000D10 /* SyncStoppedAlert.swift */,
+				CD0000000000000000000E10 /* ImportUploadPolicy.swift */,
 				CD00000000000000000001F0 /* HistoryImporter.swift */,
 				CD0000000000000000000705 /* ImportRunner.swift */,
 				CD0000000000000000000801 /* ImportBackgroundCoordinator.swift */,
@@ -573,6 +578,7 @@
 				CD0000000000000000000176 /* UploaderResponseTests.swift */,
 				CD0000000000000000000C40 /* ReceiverRejectionRecoveryTests.swift */,
 				CD0000000000000000000D20 /* SyncStoppedAlertTests.swift */,
+				CD0000000000000000000E20 /* ImportScopeTests.swift */,
 				CD0000000000000000000178 /* CrashRecoveryTests.swift */,
 				CD0000000000000000000510 /* SnapshotSupport.swift */,
 				CD0000000000000000000512 /* ScreenSnapshotTests.swift */,
@@ -782,6 +788,7 @@
 				CD0000000000000000000163 /* SyncEngine.swift in Sources */,
 				CD000000000000000000C012 /* ShortcutSync.swift in Sources */,
 				CD0000000000000000000D11 /* SyncStoppedAlert.swift in Sources */,
+				CD0000000000000000000E11 /* ImportUploadPolicy.swift in Sources */,
 				CD00000000000000000001F1 /* HistoryImporter.swift in Sources */,
 				CD0000000000000000000165 /* Throttle.swift in Sources */,
 				CD0000000000000000000167 /* Batcher.swift in Sources */,
@@ -853,6 +860,7 @@
 				CD0000000000000000000177 /* UploaderResponseTests.swift in Sources */,
 				CD0000000000000000000C41 /* ReceiverRejectionRecoveryTests.swift in Sources */,
 				CD0000000000000000000D21 /* SyncStoppedAlertTests.swift in Sources */,
+				CD0000000000000000000E21 /* ImportScopeTests.swift in Sources */,
 				CD0000000000000000000179 /* CrashRecoveryTests.swift in Sources */,
 				CD0000000000000000000511 /* SnapshotSupport.swift in Sources */,
 				CD0000000000000000000513 /* ScreenSnapshotTests.swift in Sources */,

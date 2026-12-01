@@ -461,11 +461,43 @@ private struct ImportHistoryView: View {
     @Environment(AppState.self) private var appState
     @Bindable var viewModel: SettingsViewModel
     @State private var showConfirm = false
+    @State private var isVisible = false
+    /// Keeps the iPhone awake while an import runs on this screen; the iPhone
+    /// locking would otherwise pause the import.
+    @State private var idleTimer = ImportIdleTimerGuard { UIApplication.shared.isIdleTimerDisabled = $0 }
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         List {
             importStatusSection
+
+            Section {
+                Picker("Data types", selection: $viewModel.importAllTypes) {
+                    Text("All enabled").tag(true)
+                    Text("Choose").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityLabel("Data types to import")
+
+                if !viewModel.importAllTypes {
+                    NavigationLink {
+                        ImportTypeChooserView(viewModel: viewModel)
+                    } label: {
+                        LabeledContent(
+                            "Chosen",
+                            value: "\(viewModel.importTypes.count) of \(viewModel.enabledImportTypes.count)"
+                        )
+                    }
+                    .accessibilityLabel("Choose data types, \(viewModel.importTypes.count) of \(viewModel.enabledImportTypes.count) chosen")
+                }
+            } header: {
+                Text("Data types")
+            } footer: {
+                Text(viewModel.importAllTypes
+                     ? "Every data type you've enabled is imported."
+                     : "Only the data types you choose are imported — handy for a type you just turned on.")
+            }
+            .disabled(viewModel.isImportActive)
 
             Section {
                 Picker("Time range", selection: $viewModel.importRange) {
@@ -488,11 +520,22 @@ private struct ImportHistoryView: View {
                     )
                     .accessibilityLabel("Custom import start date")
                 }
+
+                DatePicker(
+                    "End date",
+                    selection: Binding(
+                        get: { viewModel.effectiveImportEndDate },
+                        set: { viewModel.setImportEndDate($0) }
+                    ),
+                    in: viewModel.importEndLowerBound...Date(),
+                    displayedComponents: .date
+                )
+                .accessibilityLabel("Import end date")
             } header: {
-                Text("How far back")
+                Text("Dates")
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Only the data types you've enabled will be imported. Duplicate samples already captured are skipped automatically.")
+                    Text("Imports from the start through the end of the end date; today means up to now. Duplicate samples already captured are skipped automatically.")
                     // Deliberately annotates rather than hiding/disabling any
                     // preset (including "All time") — the limitation can be
                     // per data type, so a global hide would be wrong whenever
@@ -501,6 +544,19 @@ private struct ImportHistoryView: View {
                         Text(viewModel.historyAccessFooterText)
                     }
                 }
+            }
+            .disabled(viewModel.isImportActive)
+
+            Section {
+                Toggle("Upload on Wi-Fi only", isOn: Binding(
+                    get: { viewModel.importWifiOnly },
+                    set: { viewModel.setImportWifiOnly($0) }
+                ))
+                .accessibilityHint("Holds import uploads until the iPhone is on Wi-Fi")
+            } header: {
+                Text("Uploads")
+            } footer: {
+                Text("Import uploads always wait while Low Data Mode is on. With this on, they also wait for Wi-Fi. New data from live syncing still sends on any network.")
             }
 
             Section {
@@ -545,6 +601,7 @@ private struct ImportHistoryView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(!viewModel.canStartImport)
                         .accessibilityLabel("Start import over")
                         .accessibilityHint("Discards the paused progress and re-reads \(viewModel.importRange.label) from the most recent data")
                     } else {
@@ -557,7 +614,7 @@ private struct ImportHistoryView: View {
                         .buttonStyle(.borderedProminent)
                         // An import started elsewhere (onboarding's opt-in) is
                         // still a live run — don't offer to start a second one.
-                        .disabled(viewModel.isImportActive)
+                        .disabled(viewModel.isImportActive || !viewModel.canStartImport)
                         .accessibilityLabel("Start import")
                         .accessibilityHint("Imports \(viewModel.importRange.label) of past Health data, most recent first")
                     }
@@ -573,13 +630,24 @@ private struct ImportHistoryView: View {
             viewModel.loadImportState()
             viewModel.observeImportState()
             Task { await viewModel.loadHistoryAccessFloors() }
+            isVisible = true
+            updateIdleTimer()
         }
+        .onDisappear {
+            isVisible = false
+            idleTimer.release()
+        }
+        // The import finishing, failing or being cancelled flips this off and
+        // gives the idle timer back.
+        .onChange(of: viewModel.isImportActive) { _, _ in updateIdleTimer() }
+        .onChange(of: viewModel.importWaitingForNetwork) { _, _ in updateIdleTimer() }
         // Widening access happens in the iOS Settings app — the exact round trip
         // the history-limited status copy asks for — and returning from it does
         // not re-fire `.onAppear` on a screen that stayed mounted. Without this,
         // the footer keeps asserting a floor that no longer applies and the
         // custom-date picker keeps refusing dates the user can now read.
         .onChange(of: scenePhase) { _, phase in
+            updateIdleTimer(phase: phase)
             guard phase == .active else { return }
             Task { await viewModel.loadHistoryAccessFloors() }
         }
@@ -592,6 +660,14 @@ private struct ImportHistoryView: View {
         } message: {
             Text(confirmMessage)
         }
+    }
+
+    private func updateIdleTimer(phase: ScenePhase? = nil) {
+        idleTimer.update(
+            importRunning: viewModel.isImportActive,
+            waitingForNetwork: viewModel.importWaitingForNetwork,
+            screenVisible: isVisible && (phase ?? scenePhase) == .active
+        )
     }
 
     // MARK: - Status
@@ -645,7 +721,7 @@ private struct ImportHistoryView: View {
             } header: {
                 Text("Status")
             } footer: {
-                Text("You can leave the app. The import stops at a clean point, keeps its place, and continues automatically when you reopen Conduit. iOS may also grant background time to continue sooner — that's up to iOS, so it isn't guaranteed.")
+                Text("While an import runs on this screen, Conduit keeps the iPhone from auto-locking. You can leave the app. The import stops at a clean point, keeps its place, and continues automatically when you reopen Conduit. iOS may also grant background time to continue sooner — that's up to iOS, so it isn't guaranteed.")
             }
         }
     }
@@ -718,7 +794,7 @@ private struct ImportHistoryView: View {
         let keepOpen = "You can leave the app: the import pauses at a clean point and picks itself back up when you return, or in background time iOS grants it."
         // An explicit bulk upload of sensitive history is named, not implied by
         // "the data types you've enabled".
-        let sensitiveNames = viewModel.enabledSensitiveCategories.map(\.rawValue)
+        let sensitiveNames = viewModel.importSensitiveCategories.map(\.rawValue)
         let sensitive = sensitiveNames.isEmpty ? "" : " This includes your \(sensitiveNames.joined(separator: " and ")) history."
         if viewModel.canResumeImport {
             return "This discards the paused import's progress and re-reads \(viewModel.importRange.label) from the most recent data.\(sensitive) \(keepOpen)"
@@ -727,6 +803,43 @@ private struct ImportHistoryView: View {
             return "This can stage a large amount of data — potentially hundreds of thousands to millions of samples for a multi-year range. It's paged and capped so it won't overwhelm the queue, but it may take a while and use significant network to upload.\(sensitive) \(keepOpen) Continue?"
         }
         return "Conduit will read past Health data for the selected range and queue it for upload.\(sensitive) \(keepOpen) Continue?"
+    }
+}
+
+/// "Choose" under Import History's Data types: the enabled types, grouped as
+/// in Settings, each one a checkmark row.
+private struct ImportTypeChooserView: View {
+    @Bindable var viewModel: SettingsViewModel
+
+    var body: some View {
+        List {
+            ForEach(HealthCategory.allCases, id: \.self) { category in
+                let types = HealthTypeRegistry.shared.types(in: category)
+                    .filter { viewModel.enabledTypeIDs.contains($0.identifier) }
+                if !types.isEmpty {
+                    Section(category.rawValue) {
+                        ForEach(types) { type in
+                            let isChosen = viewModel.importChosenTypeIDs.contains(type.identifier)
+                            Button {
+                                viewModel.toggleImportType(type.identifier)
+                            } label: {
+                                HStack {
+                                    Text(type.displayName).foregroundStyle(.primary)
+                                    Spacer()
+                                    if isChosen {
+                                        Image(systemName: "checkmark").foregroundStyle(.tint)
+                                    }
+                                }
+                            }
+                            .accessibilityLabel(type.displayName)
+                            .accessibilityAddTraits(isChosen ? .isSelected : [])
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Choose Data Types")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

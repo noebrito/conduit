@@ -508,10 +508,10 @@ final class ShortcutSyncTests: XCTestCase {
         let outbox = OutboxDAO(database)
         try DataTypeConfigDAO(database).setEnabled(true, hkTypeId: HealthDataType.heartRate.identifier)
         _ = try outbox.stageImport(samples: [enrichedWorkout("allowed")], hkTypeId: identifier,
-            webhookId: try XCTUnwrap(webhook.id))
+            webhookId: try XCTUnwrap(webhook.id), isImport: true)
         try DataTypeConfigDAO(database).setEnabled(false, hkTypeId: HealthDataType.heartRate.identifier)
         _ = try outbox.stageImport(samples: [enrichedWorkout("disabled")], hkTypeId: identifier,
-            webhookId: try XCTUnwrap(webhook.id))
+            webhookId: try XCTUnwrap(webhook.id), isImport: true)
         let payloads = try rows(database).map { try Conduit_V1_Sample(jsonUTF8Data: $0.payloadBlob) }
         let allowed = try XCTUnwrap(payloads.first { $0.uuid == "allowed" }).workout
         XCTAssertEqual(allowed.avgHeartRateBpm, 130)
