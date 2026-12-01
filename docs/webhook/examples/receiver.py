@@ -32,7 +32,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             env = json.loads(body)
         except ValueError:
-            return self.reply(400, {"error": "invalid json"})     # permanent: app won't retry
+            return self.reply(400, {"error": "invalid json"})     # app parks it as failed; resent only if the user retries
         if env.get("schemaVersion") != "v1":
             return self.reply(400, {"error": "unsupported schemaVersion"})
 

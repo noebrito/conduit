@@ -27,12 +27,15 @@ ends of the connection; treat the token as a secret and use a long, random one.
 |---|---|---|
 | `2xx` | Deletes the delivered rows from its outbox. Resets the retry backoff. | Delivered — will never be resent. |
 | `408`, `429`, `5xx`, or a connection/network error | Marks the rows back to pending and retries with exponential backoff (honoring `Retry-After` on `429`). | Retried later. |
-| Any other `4xx` | Marks the rows permanently failed and surfaces this to the user in the app's Activity log. | **Permanently lost** — the app will not retry a `4xx`. |
+| `401` or `403` | Treats it as "the receiver rejected the token": puts the rows back to pending, keeps them, and **stops sending every batch** until the user saves a new token or URL or a Test Connection to the saved URL with the stored token passes. The app shows the pause on its Home screen and Lock Screen widget. | Kept on the phone and sent once the token or URL is fixed. |
+| Any other `4xx` | Marks the rows failed and surfaces this to the user in the app's Activity log. The app does not retry them by itself. | **Not delivered** — sent again only if the user taps "Retry All Failed" (Home or Activity), "Retry This Batch", or accepts the offer to resend after changing the token or URL. |
 
 **The one sentence to remember: answer `5xx`, never `2xx`, when your write actually fails.** A `2xx`
 tells the phone it can delete its only copy of that data. Conversely, never answer a `4xx` for a
-merely transient problem (a full disk, a dependency timeout) — that permanently drops the batch
-instead of getting it retried.
+merely transient problem (a full disk, a dependency timeout) — a `4xx` other than `401`/`403` parks
+the batch as failed until the user resends it by hand, instead of getting it retried. Answer `401`
+or `403` only when the token itself is wrong: either one pauses all delivery from the phone until
+the user fixes the token or URL.
 
 Only answer `2xx` once the batch is durably stored, or accepted for storage in a way you're
 confident will complete (e.g. handed off to a queue you trust).
