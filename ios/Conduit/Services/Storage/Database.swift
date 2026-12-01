@@ -307,14 +307,13 @@ final class AppDatabase {
             }
         }
 
-        // v13 — the receiver rejected the token (HTTP 401/403). While these
-        // are set, `SyncEngine.flush` sends nothing and the readings stay
+        // v13 — the receiver rejected the token (HTTP 401/403). While this
+        // is set, `SyncEngine.flush` sends nothing and the readings stay
         // queued as pending; saving a new token or URL, or a passing Test
-        // Connection, clears them (`SyncStateDAO.clearReceiverRejection`).
+        // Connection, clears it (`SyncStateDAO.clearReceiverRejection`).
         // Additive and nullable, so an existing install starts unpaused.
         migrator.registerMigration("v13-sync-state-receiver-rejection") { db in
             try db.alter(table: "sync_state") { t in
-                t.add(column: "rejected_at", .datetime)
                 t.add(column: "rejected_status", .integer)
             }
         }

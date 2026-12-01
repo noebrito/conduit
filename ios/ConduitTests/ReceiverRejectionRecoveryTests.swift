@@ -78,7 +78,8 @@ final class ReceiverRejectionRecoveryTests: XCTestCase {
         try insertRow(uuid: "b", state: .inflight, batchID: batchID, attempt: 2)
 
         try db.dbWriter.write {
-            try Uploader.commitRejected($0, batchID: batchID, httpStatus: 401, error: "HTTP 401: unauthorized")
+            try Uploader.commitRejected(
+                $0, batchID: batchID, httpStatus: 401, error: "HTTP 401: unauthorized", pausesSending: true)
         }
 
         for uuid in ["a", "b"] {
@@ -96,13 +97,47 @@ final class ReceiverRejectionRecoveryTests: XCTestCase {
         XCTAssertEqual(logged.first?.sampleCount, 2)
     }
 
-    func testLaterRejectionKeepsTheOriginalPauseTime() throws {
-        let first = Date(timeIntervalSince1970: 1_000_000)
-        try db.dbWriter.write { try SyncStateDAO.setReceiverRejection($0, httpStatus: 401, at: first) }
+    func testOnlyARejectionOfTheSavedURLAndStoredTokenPauses() {
+        let saved = "https://saved.example/hook"
+        let sentURL = URL(string: saved)
+        XCTAssertTrue(Uploader.rejectionAppliesToCurrentReceiver(
+            sentURL: sentURL, sentAuthorization: "Bearer current", savedURL: saved, storedToken: "current"))
+        XCTAssertFalse(Uploader.rejectionAppliesToCurrentReceiver(
+            sentURL: sentURL, sentAuthorization: "Bearer old", savedURL: saved, storedToken: "current"),
+            "a batch sent with a token the user has since replaced")
+        XCTAssertFalse(Uploader.rejectionAppliesToCurrentReceiver(
+            sentURL: URL(string: "https://old.example/hook"), sentAuthorization: "Bearer current",
+            savedURL: saved, storedToken: "current"),
+            "a batch sent to a URL the user has since replaced")
+        XCTAssertFalse(Uploader.rejectionAppliesToCurrentReceiver(
+            sentURL: sentURL, sentAuthorization: nil, savedURL: saved, storedToken: "current"))
+        XCTAssertFalse(Uploader.rejectionAppliesToCurrentReceiver(
+            sentURL: nil, sentAuthorization: "Bearer current", savedURL: saved, storedToken: "current"))
+        XCTAssertFalse(Uploader.rejectionAppliesToCurrentReceiver(
+            sentURL: sentURL, sentAuthorization: "Bearer current", savedURL: nil, storedToken: "current"))
+        XCTAssertFalse(Uploader.rejectionAppliesToCurrentReceiver(
+            sentURL: sentURL, sentAuthorization: "Bearer ", savedURL: saved, storedToken: ""))
+        XCTAssertFalse(Uploader.rejectionAppliesToCurrentReceiver(
+            sentURL: sentURL, sentAuthorization: "Bearer current", savedURL: saved, storedToken: nil))
+    }
+
+    func testRejectionOfReplacedSettingsRequeuesWithoutPausing() throws {
+        let batchID = UUID().uuidString
+        try insertRow(uuid: "a", state: .inflight, batchID: batchID, attempt: 1)
+
         try db.dbWriter.write {
-            try SyncStateDAO.setReceiverRejection($0, httpStatus: 403, at: first.addingTimeInterval(60))
+            try Uploader.commitRejected(
+                $0, batchID: batchID, httpStatus: 401, error: "HTTP 401: unauthorized", pausesSending: false)
         }
-        XCTAssertEqual(try rejection(), SyncStateDAO.ReceiverRejection(httpStatus: 403, since: first))
+
+        let row = try row("a")
+        XCTAssertEqual(row.state, .pending, "the next flush resends it with the new settings")
+        XCTAssertNil(row.batchId)
+        XCTAssertNil(row.nextAttemptAt)
+        XCTAssertEqual(try OutboxDAO(db).count(state: .failed), 0)
+        XCTAssertNil(try rejection(), "an answer about replaced settings must not pause the current ones")
+        let logged = try db.dbWriter.read { try DeliveryLogEntry.fetchAll($0) }
+        XCTAssertEqual(logged.map(\.httpStatus), [401], "Activity still records the rejected attempt")
     }
 
     func testRejectionDoesNotDisturbTheLastSyncedStamp() throws {
@@ -335,9 +370,9 @@ final class ReceiverRejectionRecoveryTests: XCTestCase {
         XCTAssertEqual(decoded.pendingCount, 1)
     }
 
-    func testMigrationAddsTheRejectionColumns() throws {
+    func testMigrationAddsTheRejectionColumn() throws {
         let columns = try db.dbWriter.read { try $0.columns(in: "sync_state").map(\.name) }
-        XCTAssertTrue(columns.contains("rejected_at"))
         XCTAssertTrue(columns.contains("rejected_status"))
+        XCTAssertFalse(columns.contains("rejected_at"))
     }
 }

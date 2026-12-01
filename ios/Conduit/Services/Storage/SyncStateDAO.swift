@@ -66,7 +66,6 @@ struct SyncStateDAO {
     /// URL, or Test Connection passes.
     struct ReceiverRejection: Equatable {
         let httpStatus: Int
-        let since: Date
     }
 
     /// Whether a status means "the receiver rejected the credentials" rather
@@ -75,19 +74,15 @@ struct SyncStateDAO {
         httpStatus == 401 || httpStatus == 403
     }
 
-    /// Record a rejection inside an existing transaction. Keeps the earliest
-    /// `since` while a pause is already in effect, so batches that were
-    /// already in flight when the first rejection landed do not move it.
-    static func setReceiverRejection(_ db: Database, httpStatus: Int, at date: Date = Date()) throws {
+    /// Record a rejection inside an existing transaction.
+    static func setReceiverRejection(_ db: Database, httpStatus: Int) throws {
         try db.execute(
             sql: """
-                INSERT INTO sync_state (id, rejected_at, rejected_status)
-                VALUES (?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    rejected_at = COALESCE(sync_state.rejected_at, excluded.rejected_at),
-                    rejected_status = excluded.rejected_status
+                INSERT INTO sync_state (id, rejected_status)
+                VALUES (?, ?)
+                ON CONFLICT(id) DO UPDATE SET rejected_status = excluded.rejected_status
                 """,
-            arguments: [singletonID, date, httpStatus]
+            arguments: [singletonID, httpStatus]
         )
     }
 
@@ -97,8 +92,8 @@ struct SyncStateDAO {
     static func clearReceiverRejection(_ db: Database) throws -> Bool {
         try db.execute(
             sql: """
-                UPDATE sync_state SET rejected_at = NULL, rejected_status = NULL
-                WHERE id = ? AND rejected_at IS NOT NULL
+                UPDATE sync_state SET rejected_status = NULL
+                WHERE id = ? AND rejected_status IS NOT NULL
                 """,
             arguments: [singletonID]
         )
@@ -109,12 +104,12 @@ struct SyncStateDAO {
     static func receiverRejection(_ db: Database) throws -> ReceiverRejection? {
         guard let row = try Row.fetchOne(
             db,
-            sql: "SELECT rejected_at, rejected_status FROM sync_state WHERE id = ?",
+            sql: "SELECT rejected_status FROM sync_state WHERE id = ?",
             arguments: [singletonID]
-        ), let since: Date = row["rejected_at"], let status: Int = row["rejected_status"] else {
+        ), let status: Int = row["rejected_status"] else {
             return nil
         }
-        return ReceiverRejection(httpStatus: status, since: since)
+        return ReceiverRejection(httpStatus: status)
     }
 
     /// Lift the pause in its own write transaction. Returns whether one was in

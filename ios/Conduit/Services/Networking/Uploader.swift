@@ -324,30 +324,66 @@ final class Uploader: NSObject {
         }
     }
 
-    private func markRejected(batchID: String, httpStatus: Int, error: String?) {
+    private func markRejected(batchID: String, httpStatus: Int, error: String?, sentRequest: URLRequest?) {
         guard let db = database else { return }
+        let storedToken = keychainStore.webhookBearerToken
         do {
-            try db.dbWriter.write { grdb in
-                try Uploader.commitRejected(grdb, batchID: batchID, httpStatus: httpStatus, error: error)
+            let paused = try db.dbWriter.write { grdb -> Bool in
+                let savedURL = try WebhookConfig
+                    .order(Column("created_at").desc)
+                    .fetchOne(grdb)?.url
+                let pausesSending = Uploader.rejectionAppliesToCurrentReceiver(
+                    sentURL: sentRequest?.url,
+                    sentAuthorization: sentRequest?.value(forHTTPHeaderField: "Authorization"),
+                    savedURL: savedURL,
+                    storedToken: storedToken
+                )
+                try Uploader.commitRejected(
+                    grdb, batchID: batchID, httpStatus: httpStatus, error: error, pausesSending: pausesSending
+                )
+                return pausesSending
             }
             // The pause is a state-class change the widget must show, and this
             // delegate callback can run in a background relaunch with no screen
             // and no other flush to carry it to the App Group container.
             deliveryDidCommit()
-            logger.warning("Batch \(batchID, privacy: .public): receiver rejected the token (\(httpStatus)); sending paused")
+            if paused {
+                logger.warning("Batch \(batchID, privacy: .public): receiver rejected the token (\(httpStatus)); sending paused")
+            } else {
+                logger.info("Batch \(batchID, privacy: .public): HTTP \(httpStatus) for a token or URL since replaced; re-queued without pausing")
+            }
         } catch {
             logger.error("markRejected error: \(error.localizedDescription, privacy: .public)")
         }
     }
 
+    /// Whether a 401/403 speaks for the receiver and token that are saved
+    /// *now*. A background upload keeps the URL and Authorization header it was
+    /// submitted with, so a batch sent before the user saved a new token or URL
+    /// can come back rejected afterwards; that answer is about the old
+    /// settings and must not pause delivery under the new ones.
+    static func rejectionAppliesToCurrentReceiver(
+        sentURL: URL?,
+        sentAuthorization: String?,
+        savedURL: String?,
+        storedToken: String?
+    ) -> Bool {
+        guard let sentURL, let savedURL, let storedToken, !storedToken.isEmpty else { return false }
+        return sentURL == URL(string: savedURL) && sentAuthorization == "Bearer \(storedToken)"
+    }
+
     /// Apply a 401/403 inside an existing write transaction: the batch's rows go
-    /// back to `pending` (kept, never failed), the attempt is recorded in
-    /// `delivery_log` for Activity, and sending pauses
+    /// back to `pending` (kept, never failed) and the attempt is recorded in
+    /// `delivery_log` for Activity. When `pausesSending` (the batch went out
+    /// with the token and URL still saved), sending pauses
     /// (`SyncStateDAO.setReceiverRejection`) so no further batch meets the same
-    /// answer. The attempt count and backoff are left alone: the pause, not
-    /// the backoff schedule, is what holds these rows, and they should go out
-    /// on the first flush after the user fixes the token or URL.
-    static func commitRejected(_ grdb: Database, batchID: String, httpStatus: Int, error: String?) throws {
+    /// answer; otherwise the next flush resends the rows with the new settings.
+    /// The attempt count and backoff are left alone: the pause, not the
+    /// backoff schedule, is what holds these rows, and they should go out on
+    /// the first flush after the user fixes the token or URL.
+    static func commitRejected(
+        _ grdb: Database, batchID: String, httpStatus: Int, error: String?, pausesSending: Bool
+    ) throws {
         let rows = try OutboxRow
             .filter(Column("batch_id") == batchID)
             .fetchAll(grdb)
@@ -368,7 +404,9 @@ final class Uploader: NSObject {
                 """,
             arguments: [batchID, Date(), httpStatus, rows.count, error]
         )
-        try SyncStateDAO.setReceiverRejection(grdb, httpStatus: httpStatus)
+        if pausesSending {
+            try SyncStateDAO.setReceiverRejection(grdb, httpStatus: httpStatus)
+        }
     }
 
     private func markFailed(batchID: String, httpStatus: Int, error: String?) {
@@ -491,7 +529,7 @@ extension Uploader: URLSessionTaskDelegate {
 
         case .rejected:
             let msg = HTTPURLResponse.localizedString(forStatusCode: status)
-            markRejected(batchID: batchID, httpStatus: status, error: "HTTP \(status): \(msg)")
+            markRejected(batchID: batchID, httpStatus: status, error: "HTTP \(status): \(msg)", sentRequest: task.originalRequest)
 
         case .failed:
             // Permanent 4xx failure.
