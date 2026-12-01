@@ -40,10 +40,11 @@ struct ImportUploadPolicy: Equatable {
     }
 
     /// Whether import rows may be batched on `path` right now. An unknown path
-    /// (the monitor hasn't reported yet) doesn't hold anything back; the
-    /// request flags still apply.
+    /// (the monitor hasn't reported yet) holds import rows: the import's drain
+    /// loop rechecks on every poll, so this only delays them until the first
+    /// report. Live rows are never held.
     func allowsImportUploads(on path: NetworkPathState?) -> Bool {
-        guard let path else { return true }
+        guard let path else { return false }
         if path.isConstrained { return false }
         if wifiOnly && path.isExpensive { return false }
         return true

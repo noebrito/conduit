@@ -41,6 +41,37 @@ final class ImportRunCoordinator: @unchecked Sendable {
     /// `release` can report it once nothing holds the claim any more.
     private var endedPausedForLockedDevice = false
     private var lockPauseHandler: (@Sendable () -> Void)?
+    private var waitingForNetwork = false
+    private var waitingForNetworkHandler: (@Sendable (Bool) -> Void)?
+
+    /// Called — on the reporting thread — whenever the live run starts or stops
+    /// waiting for a network its uploads may use, whichever task drives it.
+    /// One handler; the last set wins.
+    var onWaitingForNetworkChanged: (@Sendable (Bool) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return waitingForNetworkHandler }
+        set { lock.lock(); waitingForNetworkHandler = newValue; lock.unlock() }
+    }
+
+    /// True while the live run is holding its uploads for the network.
+    var isWaitingForNetwork: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return waitingForNetwork
+    }
+
+    /// Record whether the run `runId` (which must hold the claim) is waiting
+    /// for the network. Cleared when the claim is released.
+    func setWaitingForNetwork(_ waiting: Bool, runId: String) {
+        lock.lock()
+        guard activeRunId == runId, waitingForNetwork != waiting else {
+            lock.unlock()
+            return
+        }
+        waitingForNetwork = waiting
+        let handler = waitingForNetworkHandler
+        lock.unlock()
+        handler?(waiting)
+    }
 
     /// Called — on the releasing thread, after the claim is free — whenever a
     /// run that ended as a locked-iPhone pause releases its claim. Firing after
@@ -106,7 +137,11 @@ final class ImportRunCoordinator: @unchecked Sendable {
         let pausedForLock = endedPausedForLockedDevice
         endedPausedForLockedDevice = false
         let handler = lockPauseHandler
+        let wasWaiting = waitingForNetwork
+        waitingForNetwork = false
+        let waitingHandler = waitingForNetworkHandler
         lock.unlock()
+        if wasWaiting { waitingHandler?(false) }
         if pausedForLock { handler?() }
     }
 
@@ -431,7 +466,8 @@ final class ImportRunner {
                             status: .running
                         )
                     },
-                    onWaitingForNetwork: { [progressDAO] waiting in
+                    onWaitingForNetwork: { [progressDAO, coordinator] waiting in
+                        coordinator.setWaitingForNetwork(waiting, runId: runId)
                         onProgress(Progress(
                             typeDisplayName: type.displayName,
                             typeIndex: index,

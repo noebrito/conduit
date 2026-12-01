@@ -94,8 +94,8 @@ actor SyncEngine {
         self.batcher = Batcher(database: database)
         self.bearerToken = bearerToken ?? { keychain.webhookBearerToken }
         self.submitUpload = submitUpload ?? { uploader.upload(batch: $0, webhookURL: $1, bearerToken: $2) }
-        self.importUploadsAllowed = importUploadsAllowed ?? {
-            ImportUploadPolicy.load().allowsImportUploads(on: NetworkPathObserver.shared.current)
+        self.importUploadsAllowed = importUploadsAllowed ?? { [path = NetworkPathObserver.shared] in
+            ImportUploadPolicy.load().allowsImportUploads(on: path.current)
         }
         self.keychain = keychain
         // Default throttle; replaced from stored webhook config on first use.

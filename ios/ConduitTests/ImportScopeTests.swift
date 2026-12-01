@@ -250,8 +250,8 @@ final class ImportScopeTests: XCTestCase {
         XCTAssertFalse(ImportUploadPolicy(wifiOnly: true).allowsImportUploads(on: cellular))
         XCTAssertTrue(ImportUploadPolicy(wifiOnly: true).allowsImportUploads(on: wifi))
         XCTAssertFalse(ImportUploadPolicy(wifiOnly: false).allowsImportUploads(on: lowData))
-        XCTAssertTrue(ImportUploadPolicy(wifiOnly: true).allowsImportUploads(on: nil),
-                      "An unknown path holds nothing; the request flags still apply")
+        XCTAssertFalse(ImportUploadPolicy(wifiOnly: false).allowsImportUploads(on: nil),
+                       "An unknown path holds import rows until the monitor reports")
     }
 
     func testWifiOnlyIsOffByDefault() throws {
@@ -469,6 +469,49 @@ final class ImportScopeTests: XCTestCase {
 
         guardian.release()
         XCTAssertEqual(calls.count, 6, "Releasing what isn't held changes nothing")
+    }
+
+    /// An automatic resume drives the run with no progress callback; the
+    /// screen must still learn that it is waiting for the network.
+    @MainActor
+    func testARunWithoutAProgressCallbackStillReportsWaitingForTheNetwork() async throws {
+        let (database, webhookID) = try makeDatabase()
+        var webhook = try XCTUnwrap(WebhookConfigDAO(database).first())
+        webhook.outboxCap = 1
+        try WebhookConfigDAO(database).save(&webhook)
+        try OutboxDAO(database).stageImport(samples: [sample(steps, endMs: 1)], hkTypeId: steps.identifier,
+                                            webhookId: webhookID, isImport: true)
+        let coordinator = ImportRunCoordinator()
+        let engine = SyncEngine(
+            database: database,
+            readImportPage: { type, _, _, _, _ in
+                AnchoredReader.Result(samples: [self.sample(type, endMs: 50)], deletedUuids: [], newAnchor: nil)
+            },
+            bearerToken: { "token" },
+            submitUpload: { _, _, _ in true },
+            importUploadsAllowed: { false }
+        )
+        let runner = ImportRunner(database: database, engine: engine, coordinator: coordinator, probe: NoFloorsProbe())
+        let viewModel = SettingsViewModel(
+            appState: AppState(database: database), importCoordinator: coordinator, historyAccessProbe: NoFloorsProbe())
+        viewModel.observeImportState()
+
+        let run = Task.detached { await runner.start(range: .last30Days, since: nil, types: [self.steps]) }
+        let deadline = Date().addingTimeInterval(5)
+        while !viewModel.importWaitingForNetwork && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(viewModel.importWaitingForNetwork)
+        XCTAssertTrue(coordinator.isWaitingForNetwork)
+
+        coordinator.requestCancellation()
+        _ = await run.value
+        XCTAssertFalse(coordinator.isWaitingForNetwork, "The wait ends with the run")
+        let clearedBy = Date().addingTimeInterval(5)
+        while viewModel.importWaitingForNetwork && Date() < clearedBy {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertFalse(viewModel.importWaitingForNetwork)
     }
 
     func testIdleTimerIsGivenBackWhileTheImportWaitsForTheNetwork() {

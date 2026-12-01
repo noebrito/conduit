@@ -66,8 +66,9 @@ final class SettingsViewModel {
     var importChosenTypeIDs: Set<String> = []
     /// "Upload imports on Wi-Fi only" (`ImportUploadPolicy`). Off by default.
     private(set) var importWifiOnly = ImportUploadPolicy.load().wifiOnly
-    /// The live import is holding its uploads until the network allows them.
-    var importWaitingForNetwork = false
+    /// The live import — whichever task drives it — is holding its uploads
+    /// until the network allows them (`ImportRunCoordinator`).
+    private(set) var importWaitingForNetwork = false
     /// The resumable run whose choices were last restored onto the screen, so
     /// returning from the type chooser doesn't overwrite edits made since.
     private var restoredImportRunId: String?
@@ -227,6 +228,14 @@ final class SettingsViewModel {
     /// freezing on the snapshot taken at `.onAppear`.
     func observeImportState() {
         guard importObservation == nil else { return }
+        importWaitingForNetwork = importCoordinator.isWaitingForNetwork
+        importCoordinator.onWaitingForNetworkChanged = { [weak self] waiting in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.importWaitingForNetwork = waiting
+                self.applyObservedImportState(run: self.importRun)
+            }
+        }
         // `checkpoint` writes the run row and the per-type rows in ONE
         // transaction, so tracking the run alone still sees every update.
         let observation = ValueObservation.tracking { db in
@@ -265,7 +274,9 @@ final class SettingsViewModel {
             hasLocalOutcomeCopy = false
         }
         guard !hasLocalOutcomeCopy else { return }
-        importProgressText = Self.statusText(for: run)
+        importProgressText = run.status == .running && importWaitingForNetwork
+            ? Self.waitingForNetworkText(wifiOnly: importWifiOnly)
+            : Self.statusText(for: run)
     }
 
     func stopObservingImportState() {
@@ -826,7 +837,6 @@ final class SettingsViewModel {
         outcomeCopyRunId = nil
         defer {
             isImporting = false
-            importWaitingForNetwork = false
             importTask = nil
             // Refresh the persisted state, but keep the specific terminal copy
             // the body just set — statusText has no cancelled / queue-draining
@@ -851,7 +861,6 @@ final class SettingsViewModel {
             Task { @MainActor in
                 guard let self else { return }
                 self.importStagedCount = progress.stagedTotal
-                self.importWaitingForNetwork = progress.waitingForNetwork
                 guard !self.isCancellingImport else { return }
                 self.importProgressText = progress.waitingForNetwork
                     ? Self.waitingForNetworkText(wifiOnly: self.importWifiOnly)
