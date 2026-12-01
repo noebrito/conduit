@@ -58,6 +58,11 @@ struct OutboxRow: Codable, Identifiable, Equatable, FetchableRecord, MutablePers
     /// time-based staleness check, independent of whether the background
     /// `URLSession` still reports the batch as active.
     var inflightAt: Date?
+    /// Staged by an explicit history import (migration `v14-import-scope`)
+    /// rather than by live capture. Import rows are batched apart from live
+    /// rows so their uploads can wait for Wi-Fi / respect Low Data Mode
+    /// (`UploadNetworkPolicy`) without holding live data back.
+    var isImport: Bool = false
 
     static let databaseTableName = "outbox"
 
@@ -75,6 +80,7 @@ struct OutboxRow: Codable, Identifiable, Equatable, FetchableRecord, MutablePers
         case nextAttemptAt = "next_attempt_at"
         case lastError = "last_error"
         case inflightAt = "inflight_at"
+        case isImport = "is_import"
     }
 
     mutating func didInsert(_ inserted: InsertionSuccess) {

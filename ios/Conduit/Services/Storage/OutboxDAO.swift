@@ -51,7 +51,8 @@ struct OutboxDAO {
         hkTypeId: String,
         webhookId: Int64,
         createdAt: Date,
-        bumpTally: Bool = true
+        bumpTally: Bool = true,
+        isImport: Bool = false
     ) throws -> Bool {
         var sample = sample
         if case .workout(var workout)? = sample.value,
@@ -66,8 +67,8 @@ struct OutboxDAO {
             sql: """
                 INSERT OR IGNORE INTO outbox
                     (webhook_id, hk_sample_uuid, hk_type_id, payload_blob,
-                     created_at, state, attempt_count)
-                VALUES (?, ?, ?, ?, ?, ?, 0)
+                     created_at, state, attempt_count, is_import)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
                 """,
             arguments: [
                 webhookId,
@@ -76,6 +77,7 @@ struct OutboxDAO {
                 payload,
                 createdAt,
                 OutboxState.pending.rawValue,
+                isImport,
             ]
         )
         let inserted = db.changesCount > 0
@@ -319,7 +321,8 @@ struct OutboxDAO {
                     hkTypeId: hkTypeId,
                     webhookId: webhookId,
                     createdAt: syncedAt,
-                    bumpTally: false
+                    bumpTally: false,
+                    isImport: true
                 )
                 if inserted {
                     insertedCount += 1

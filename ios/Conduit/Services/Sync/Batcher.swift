@@ -30,6 +30,9 @@ struct Batcher {
         let batchID: String
         let rowIDs: [Int64]
         let encodedJSON: Data
+        /// Every row in this batch was staged by a history import
+        /// (`OutboxRow.isImport`); a batch never mixes import and live rows.
+        var isImport: Bool = false
     }
 
     init(database: AppDatabase) {
@@ -52,10 +55,12 @@ struct Batcher {
         limit: Int,
         deviceID: String,
         excludingTypeIDs: Set<String> = [],
+        includeImportRows: Bool = true,
         now: Date = Date()
     ) throws -> BatchResult? {
         let batchID = UUID().uuidString
         var drainedRows: [OutboxRow] = []
+        var batchIsImport = false
 
         try database.dbWriter.write { db in
             // Drain and mark inflight atomically in one transaction.
@@ -67,25 +72,36 @@ struct Batcher {
             // taken even when it alone exceeds the ceiling — sending it alone is
             // the only way it ever drains, and skipping it would wedge every row
             // behind it. Rows left behind stay `pending` for the next batch.
+            //
+            // Live rows go first and never share a batch with import rows, so
+            // an import batch held for Wi-Fi / Low Data Mode
+            // (`ImportUploadPolicy`) can't hold live data back with it.
             var request = OutboxRow
                 .filter(Column("state") == OutboxState.pending.rawValue)
                 .filter(Column("next_attempt_at") == nil || Column("next_attempt_at") <= now)
             if !excludingTypeIDs.isEmpty {
                 request = request.filter(!excludingTypeIDs.contains(Column("hk_type_id")))
             }
-            let cursor = try request
-                .order(Column("created_at").asc)
-                .limit(limit)
-                .fetchCursor(db)
+            for isImport in includeImportRows ? [false, true] : [false] {
+                let cursor = try request
+                    .filter(Column("is_import") == isImport)
+                    .order(Column("created_at").asc)
+                    .limit(limit)
+                    .fetchCursor(db)
 
-            var bytes = 0
-            while let row = try cursor.next() {
-                let size = row.payloadBlob.count
-                if !drainedRows.isEmpty, bytes + size > Batcher.maxBatchPayloadBytes {
+                var bytes = 0
+                while let row = try cursor.next() {
+                    let size = row.payloadBlob.count
+                    if !drainedRows.isEmpty, bytes + size > Batcher.maxBatchPayloadBytes {
+                        break
+                    }
+                    drainedRows.append(row)
+                    bytes += size
+                }
+                if !drainedRows.isEmpty {
+                    batchIsImport = isImport
                     break
                 }
-                drainedRows.append(row)
-                bytes += size
             }
 
             guard !drainedRows.isEmpty else { return }
@@ -141,6 +157,6 @@ struct Batcher {
         let rowIDs = drainedRows.compactMap(\.id)
 
         logger.info("Built batch \(batchID, privacy: .public) with \(rowIDs.count) rows across \(grouped.count) types")
-        return BatchResult(batchID: batchID, rowIDs: rowIDs, encodedJSON: encodedJSON)
+        return BatchResult(batchID: batchID, rowIDs: rowIDs, encodedJSON: encodedJSON, isImport: batchIsImport)
     }
 }

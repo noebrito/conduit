@@ -82,6 +82,16 @@ enum ImportStopCause: String, Codable {
 /// offers one import at a time; per-type resume points live in
 /// `ImportTypeProgress`.
 struct ImportRunState: Codable, Equatable, FetchableRecord, PersistableRecord {
+    /// The chosen data types as a set, `nil` for "every enabled type".
+    var chosenTypeIDs: Set<String>? {
+        typeIds.map { Set($0.split(separator: ",").map(String.init)) }
+    }
+
+    /// Encode a chosen-types set for `typeIds` (sorted, so it is stable).
+    static func encodeTypeIDs(_ ids: Set<String>?) -> String? {
+        ids.map { $0.sorted().joined(separator: ",") }
+    }
+
     var id: Int64
     /// Groups this run's per-type rows. A new run gets a new id so stale per-type
     /// rows from an older range can never be mistaken for resume points.
@@ -90,6 +100,14 @@ struct ImportRunState: Codable, Equatable, FetchableRecord, PersistableRecord {
     var rangeId: String
     /// Resolved window floor; `nil` for "All time".
     var rangeStart: Date?
+    /// Resolved window ceiling: every type's read starts here instead of at
+    /// the newest sample. `nil` means "up to now" (every run before v14).
+    var rangeEnd: Date? = nil
+    /// The data types the user chose for this run, comma-joined
+    /// `HealthDataType.identifier`s. `nil` means "every enabled type" (every
+    /// run before v14, and the default). A resume narrows the currently
+    /// enabled types to this set rather than widening to all of them.
+    var typeIds: String? = nil
     var status: ImportRunStatus
     /// Total rows staged across every type in this run (survives relaunch).
     var stagedCount: Int
@@ -133,6 +151,8 @@ struct ImportRunState: Codable, Equatable, FetchableRecord, PersistableRecord {
         case runId = "run_id"
         case rangeId = "range_id"
         case rangeStart = "range_start"
+        case rangeEnd = "range_end"
+        case typeIds = "type_ids"
         case status
         case stagedCount = "staged_count"
         case failureReason = "failure_reason"

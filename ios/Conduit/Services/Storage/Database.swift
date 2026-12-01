@@ -318,6 +318,24 @@ final class AppDatabase {
             }
         }
 
+        // v14 — an import can be scoped to a chosen end date and a chosen few
+        // data types. Both are persisted on the run so a Resume (by the user,
+        // or automatically after a pause) reads the same window and the same
+        // types instead of widening to "up to now, every enabled type".
+        // `outbox.is_import` marks rows staged by an import, so their uploads
+        // can respect Low Data Mode and the Wi-Fi-only switch while live
+        // capture keeps sending on any network. Additive: NULL / 0 keep every
+        // existing run and row on the old behaviour.
+        migrator.registerMigration("v14-import-scope") { db in
+            try db.alter(table: "import_run") { t in
+                t.add(column: "range_end", .datetime)
+                t.add(column: "type_ids", .text)
+            }
+            try db.alter(table: "outbox") { t in
+                t.add(column: "is_import", .boolean).notNull().defaults(to: false)
+            }
+        }
+
         return migrator
     }
 }

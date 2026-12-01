@@ -169,6 +169,9 @@ final class ImportRunner {
         let typeIndex: Int
         let typeCount: Int
         let stagedTotal: Int
+        /// The import is waiting for a network its uploads may use (Low Data
+        /// Mode is on, or Wi-Fi-only is on and the iPhone isn't on Wi-Fi).
+        var waitingForNetwork: Bool = false
     }
 
     /// What a run ended as. `status.isSuccess` is true only for a fully
@@ -235,10 +238,19 @@ final class ImportRunner {
 
     /// Begin a brand-new run, discarding any previous run's resume points (they
     /// belong to a different range and must never be reused).
+    ///
+    /// - Parameters:
+    ///   - until: the newest end of the window; each type's read starts here
+    ///     instead of at its newest sample. `nil` reads up to now.
+    ///   - chosenTypeIDs: the data types the user picked, persisted so a resume
+    ///     covers the same ones. `nil` means "every enabled type"; `types` is
+    ///     what this pass imports either way.
     func start(
         range: ImportRange,
         since: Date?,
+        until: Date? = nil,
         types: [HealthDataType],
+        chosenTypeIDs: Set<String>? = nil,
         onProgress: @escaping (Progress) -> Void = { _ in }
     ) async -> Outcome {
         let runId = UUID().uuidString
@@ -251,12 +263,14 @@ final class ImportRunner {
                 runId: runId,
                 rangeId: range.rawValue,
                 rangeStart: since,
+                rangeEnd: until,
+                chosenTypeIDs: chosenTypeIDs,
                 typesTotal: types.count
             )
         } catch {
             return await fail(error, staged: 0)
         }
-        return await execute(runId: runId, since: since, types: types, onProgress: onProgress)
+        return await execute(runId: runId, since: since, until: until, types: types, onProgress: onProgress)
     }
 
     /// Continue the persisted run from each type's stored cursor.
@@ -264,17 +278,27 @@ final class ImportRunner {
     /// Types that already read their range to the end are skipped; every other
     /// type restarts its paging at the persisted cursor, which is the whole point
     /// of the durable state.
+    ///
+    /// `types` is the currently enabled set. A run the user scoped to a chosen
+    /// few types is narrowed back to those (`scopedTypes`), and its end date is
+    /// kept, so a resume never widens what the user asked to import.
     func resume(
-        types: [HealthDataType],
+        types enabledTypes: [HealthDataType],
         onProgress: @escaping (Progress) -> Void = { _ in }
     ) async -> Outcome {
         guard let run = try? progressDAO.currentRun() else {
             return Outcome(status: .interrupted, staged: 0, failureReason: nil, hitCap: false, cancelled: false)
         }
+        let types = ImportRunner.scopedTypes(enabledTypes, chosen: run.chosenTypeIDs)
         // A run already being driven must never be driven a second time: two
         // executions would checkpoint the same rows and race on finishRun.
         guard coordinator.claim(run.runId) else { return busyOutcome() }
         defer { coordinator.release(run.runId) }
+        // Every type the user chose has since been turned off: there is nothing
+        // to read, and an empty pass must not be recorded as a finished import.
+        if run.chosenTypeIDs != nil && types.isEmpty {
+            return Outcome(status: run.status, staged: run.stagedCount, failureReason: nil, hitCap: false, cancelled: false)
+        }
 
         do {
             // The enabled set can have grown since the run began; without this the
@@ -289,9 +313,17 @@ final class ImportRunner {
         return await execute(
             runId: run.runId,
             since: run.rangeStart,
+            until: run.rangeEnd,
             types: types,
             onProgress: onProgress
         )
+    }
+
+    /// The types a run covers: every enabled type, or — when the user chose a
+    /// few — the enabled ones among those, in registry order.
+    static func scopedTypes(_ enabled: [HealthDataType], chosen: Set<String>?) -> [HealthDataType] {
+        guard let chosen else { return enabled }
+        return enabled.filter { chosen.contains($0.identifier) }
     }
 
     /// The persisted state the UI renders. Reconciles a `running` row left behind
@@ -335,6 +367,7 @@ final class ImportRunner {
     private func execute(
         runId: String,
         since: Date?,
+        until: Date?,
         types: [HealthDataType],
         onProgress: @escaping (Progress) -> Void
     ) async -> Outcome {
@@ -362,7 +395,9 @@ final class ImportRunner {
             // What this type already staged in an earlier (interrupted) pass. The
             // running UI total is the run total so far plus what THIS pass adds.
             let priorStaged = existing?.stagedCount ?? 0
-            let startCursor = existing?.cursor
+            // A type that hasn't read a page yet starts at the run's end date
+            // (or the newest sample, for "up to now").
+            let startCursor = existing?.cursor ?? until
             let runTotalBefore = stagedTotal
 
             onProgress(Progress(
@@ -395,6 +430,15 @@ final class ImportRunner {
                             stagedCount: priorStaged + staged,
                             status: .running
                         )
+                    },
+                    onWaitingForNetwork: { [progressDAO] waiting in
+                        onProgress(Progress(
+                            typeDisplayName: type.displayName,
+                            typeIndex: index,
+                            typeCount: types.count,
+                            stagedTotal: (try? progressDAO.currentRun())?.stagedCount ?? runTotalBefore,
+                            waitingForNetwork: waiting
+                        ))
                     }
                 )
             } catch {

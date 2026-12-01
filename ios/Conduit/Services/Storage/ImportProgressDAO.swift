@@ -43,6 +43,8 @@ struct ImportProgressDAO {
         runId: String,
         rangeId: String,
         rangeStart: Date?,
+        rangeEnd: Date? = nil,
+        chosenTypeIDs: Set<String>? = nil,
         typesTotal: Int,
         now: Date = Date()
     ) throws -> ImportRunState {
@@ -51,6 +53,8 @@ struct ImportProgressDAO {
             runId: runId,
             rangeId: rangeId,
             rangeStart: rangeStart,
+            rangeEnd: rangeEnd,
+            typeIds: ImportRunState.encodeTypeIDs(chosenTypeIDs),
             status: .running,
             stagedCount: 0,
             failureReason: nil,
