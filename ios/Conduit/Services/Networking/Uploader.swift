@@ -37,7 +37,8 @@ final class Uploader: NSObject {
     /// Forwarded by `AppDelegate` after iOS relaunches us for background session events.
     var backgroundCompletionHandler: (() -> Void)?
 
-    /// Awaited after a successful delivery (`markSent`) commits. The URLSession
+    /// Awaited after a successful delivery (`markSent`) or a 401/403 rejection
+    /// (`markRejected`) commits. The URLSession
     /// delegate runs after the wake that started the upload has already ended,
     /// so nothing else pushes the new "last synced" stamp and pending count into
     /// the widget's container past its write throttle. Wired to

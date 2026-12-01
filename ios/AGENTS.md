@@ -409,7 +409,8 @@ undocumented by Apple, and two processes writing one SQLite file is its own haza
   counting from the previous sync until the hourly self-refresh (the "14 minutes ago one minute
   after a sync" bug). Self-ticking text cannot learn about a new sync. So every container write
   goes through one reload rule, `ConduitStatusSnapshot.reloadDecision`: a state-*class* change
-  (`shouldReloadTimelines` — error, failed count crossing zero, import headline, leaving `.idle`)
+  (`shouldReloadTimelines` — error, failed count crossing zero, import headline, a 401/403
+  sending pause starting or ending, leaving `.idle`)
   always reloads; otherwise a stamp different from the one the last reload carried reloads
   unconditionally in the foreground (budget-exempt, WidgetKit logs "budget exempt reason:
   containerApp") and in the background at most once per `widgetReloadFloor` (30 min). Scene phase
@@ -453,7 +454,8 @@ undocumented by Apple, and two processes writing one SQLite file is its own haza
   wake that started the upload has ended, so it calls `Uploader.onDeliveryCommitted` (wired to
   `flushStatusSnapshot` in `AppState.init`); commits landing while a flush is still queued coalesce
   into it, and `urlSessionDidFinishEvents` awaits the flush before calling the system completion
-  handler. Retry/failure outcomes don't hook it: they write no stamp or purge.
+  handler. `markRejected` (401/403) hooks it too, since a sending pause is a class change; other
+  retry/failure outcomes don't: they write no stamp or purge.
   Regression: `WidgetDeliveryFlushTests` — it must seed an OLD `last_synced_at`; a never-synced
   start passes without the fix. In DEBUG builds running under XCTest (`XCTestConfigurationFilePath`
   set), `ConduitStatusSnapshot.containerURL` falls back to a temp dir when the unsigned test host
